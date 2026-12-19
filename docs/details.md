@@ -82,7 +82,7 @@ at any zoom (Alt + scroll sizes the brush). A new frame, a turn, a crop or strai
 ## Exif tab
 
 The **Exif** tab keeps the rolls, the photo and the filmstrip, and swaps the right column for the
-metadata written into exported files: **date**, **location**, **camera**, **lens** and **film stock**.
+metadata written into exported files: **date**, **location**, **camera**, **lens**, **exposure** and **film stock**.
 
 - The roll details on the left are every frame's defaults; they show greyed out ("· from roll").
   Typing in the Exif tab gives the selected frames their own value; clearing a field goes back to the roll's.
@@ -105,6 +105,63 @@ metadata written into exported files: **date**, **location**, **camera**, **lens
 - **Saved as you go**: a field lights up when its value is stored, and "✓ Saved · 3 frames" shows how many
   frames it reached. Roll details say so in the status bar.
 - **Roll details** fold away (ROLL DETAILS), so a session with several rolls keeps the list in view.
+- **Exposure** is what the camera was set to, as text (`1/250s f/8 ISO 400`); it is written instead of the
+  scanning camera's own exposure. A Negativicer roll fills it for every frame.
+
+## Negativicer rolls (.nfr)
+
+A light-meter app can keep a log of a roll while it is shot: the camera, lens and film, and for every
+frame the time, place, exposure, what the meter read and a picture of the scene. DumbConvert reads such
+a log in the open NFR format ([Negative Film Roll 1.x](https://github.com/MatthiasToberer/nfr-format), `.nfr`
+or `.nfr.json`), as written by the [Negativicer](https://negativicer.com) app, and its older `.negativicer` files.
+
+**Opening one.** Put the roll file in the folder of the scans (or the folder above it) and drop the folder as a
+roll, or use **+ › Add Roll from Negativicer…**, or right-click a roll › **Import Negativicer Roll…**, or drop
+the file on the window. A window then pairs the scans with the frames of the log:
+
+- Each scan's row shows the scan, the frame it is paired with, the phone's picture of that frame and its notes,
+  so a wrong pairing shows at a glance.
+- **Order**: by the number the file name ends in (`roll2_00007.ARW` is frame 7), or the scans in order of their
+  names, or the same from the last. Automatic takes the numbers when every numbered scan names a frame of the
+  roll, else the order. Scans whose name has no number (`flatfile.ARW`) are paired with no frame.
+- **Shift** moves every scan that many frames on (frame 1 not scanned, a leader scanned first). A row's menu
+  pairs one scan by hand.
+- **Film**: the roll's film found in the film list by maker and name (`HP5+` is Ilford HP5 Plus), else
+  "Other B&W / colour negative"; it can be changed.
+- **Fill in** picks what the log fills in. A detail you typed is kept, unless **Also replace** is on. Importing
+  again replaces what the last import filled in.
+
+**What it fills in.** Film stock; camera and lens (a frame shot with another lens gets its own); date and time
+of every frame; the place of every frame that has one (the log's place name is shown, only coordinates go
+into the file); the roll's place (its first frame's); the exposure of every frame; developer, dilution, time,
+temperature and push/pull into the exported metadata.
+
+**What it changes in the conversion.** Only what the photographer decided at the camera, and every change is an
+ordinary slider value that Undo and Reset take back:
+
+- **Print as metered** (on by default). A converter brings every frame to a normal brightness, also a frame
+  that was darker or lighter on purpose. The log knows what the meter read and what was set, so DumbConvert
+  sets **Exposure** and **Contrast** to print each frame as metered, once the roll is measured. It renders the
+  frame, measures it and corrects, a few times over.
+  - *Spots placed in zones* (Zone System metering). Each zone is one stop of print brightness: zone V middle
+    grey (18 % reflectance), zone III 4.5 %, zone VII 72 %. Exposure moves the spots' average to their zones,
+    Contrast their spread, like the time and the paper grade under an enlarger.
+    The spots are measured where they lie in the phone's picture (inside the part the film frame covers, when
+    the log says). They are used only when they agree with the scan: the spot that read brighter on the meter
+    must be brighter in the scan too, and the scan must be turned like the picture (landscape or portrait).
+    Turn and crop the frame first, then **Meter This Frame**. Zones that ask for the brighter spot to print
+    darker are not used either.
+  - *Otherwise* the deviation from the meter: the stops the film got over or under what the meter read
+    (a filter's light loss and a long exposure's reciprocity counted). The light in the middle of the frame,
+    averaged as a reflected-light meter does, prints that many stops off middle grey.
+  - The Negativicer panel (right, under Refine) runs it again for one frame or the whole roll.
+- **Push/pull.** A pushed roll's thin shadows open up a little (Shadows +0.08 a stop, at most +0.24); a pulled
+  roll's flat negatives get a little more Contrast (+5 % a stop). A starting point for the roll, nothing more.
+- **Blank frames** (skipped or wasted, as the log says) are left out of the roll's analysis.
+
+The phone's picture never takes part in the conversion: it is a reference for you, in the import window and in
+the **Negativicer** panel (colour or monochrome, folds away like Refine). The roll file is read, never changed;
+the session remembers where it is.
 
 ## Editing tools
 
@@ -179,6 +236,9 @@ does not fit continues on a second sheet. The sheet is drawn by NegPy's contact-
 | `dumbconvert/engine.py` | Maps DumbConvert's sliders onto NegPy's `WorkspaceConfig` and calls its renderer. **Start here.** |
 | `dumbconvert/app.py` | The window: film strip, preview, sliders, export. |
 | `dumbconvert/keys.py` | Key bindings: the list of actions, the defaults, the keyboard drawing, saving. |
+| `dumbconvert/nfr.py` | Reads Negativicer rolls (NFR and `.negativicer`) and pairs scans with their frames. |
+| `dumbconvert/nfr_dialog.py` | The window that pairs a roll's scans with the frames of a Negativicer roll. |
+| `dumbconvert/metering.py` | Exposure and contrast from a frame's metering: deviation and Zone System spots. |
 | `vendor/negpy/` | NegPy's conversion engine (a trimmed copy, changed for this app). Its `docs/PIPELINE.md` explains the colour science. |
 
 ## How the controls map to NegPy

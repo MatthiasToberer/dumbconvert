@@ -31,6 +31,7 @@ FIELDS = [
     ("gps", "Location", "Date & place", "Search a place, or paste coordinates"),
     ("camera_model", "Camera", "Camera & lens", "e.g. Leica M6"),
     ("lens_model", "Lens", "Camera & lens", "e.g. Summicron-M 50mm f/2"),
+    ("exposure", "Exposure", "Camera & lens", "e.g. 1/125s f/8 ISO 400"),
     ("film_stock_id", "Stock", "Film", ""),
 ]
 KEYS = [f[0] for f in FIELDS]
@@ -573,6 +574,11 @@ class ExifPanel(QWidget):
         if key in PRESET_KINDS:
             e = PresetField(PRESET_KINDS[key], example)
             e.committed.connect(lambda t, k=key: self._emit(k, t))
+            return e
+        if key == "exposure":
+            e = QLineEdit()
+            e.setPlaceholderText(example)
+            e.editingFinished.connect(lambda e=e: self._emit(key, e.text().strip()))
             return e
         c = ChevronCombo()                                # film stock
         c.setEditable(True)

@@ -1882,7 +1882,7 @@ def parse_gps(text: str) -> tuple[float, float] | None:
 
 def metadata_from_exif(f: dict, roll_name: str = "", frame: int | None = None):
     """NegPy MetadataConfig from a frame's EXIF fields (the keys of the Exif tab, plus the
-    roll's push/pull). Empty fields are left out."""
+    roll's push/pull and development). Empty fields are left out."""
     from negpy.features.metadata.models import MetadataConfig
 
     text = lambda k: str(f.get(k) or "").strip()
@@ -1891,7 +1891,9 @@ def metadata_from_exif(f: dict, roll_name: str = "", frame: int | None = None):
               capture_date=text("capture_date"), location_city=text("location_city"),
               gps_latitude=(parse_gps(text("gps")) or (None, None))[0],
               gps_longitude=(parse_gps(text("gps")) or (None, None))[1],
-              push_pull=int(f.get("push_pull") or 0), capture_roll=roll_name, capture_frame=frame)
+              push_pull=int(f.get("push_pull") or 0), capture_roll=roll_name, capture_frame=frame,
+              exposure_override=text("exposure"), developer=text("developer"), process_dilution=text("process_dilution"),
+              process_time_seconds=f.get("process_time_seconds"), process_temperature_c=f.get("process_temperature_c"))
     stock = stock_by_id(text("film_stock_id")) if text("film_stock_id") else None
     if stock:
         kw.update(film=stock["displayName"], film_stock_id=stock["id"],

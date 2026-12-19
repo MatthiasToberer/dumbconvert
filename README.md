@@ -35,6 +35,7 @@
 - **Rolls match.** A roll is measured as one, so its frames share the same colour.
 - **Keyboard first.** Everything has a key, and every key can be changed.
 - **Film data in the file.** Stock, camera, lens, date and place go into the EXIF.
+- **Shot with a light-meter app?** Add its log of the roll ([NFR](https://github.com/MatthiasToberer/nfr-format), e.g. from Negativicer): film, camera, dates, places and exposures come with it, and every frame prints as it was metered.
 - **Any format.** JPEG, HEIC, TIFF, PNG, AVIF, JPEG XL, WebP, or DNG for your raw editor.
 - **Dust, your way.** Click a speck, or draw around an area and let it find the dust and scratches.
 - **Contact sheets.** A whole roll on one sheet, film edges included.

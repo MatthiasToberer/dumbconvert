@@ -45,7 +45,7 @@ from PySide6.QtWidgets import (
     QStyledItemDelegate, QToolButton, QToolTip, QVBoxLayout, QWidget,
 )
 
-from . import engine, exif_panel, keys, pro, settings
+from . import engine, exif_panel, keys, metering, nfr, pro, settings
 
 APP_NAME = "DumbConvert"
 PREVIEW_SIZE = 1600   # least long edge of the live preview
@@ -122,6 +122,7 @@ class Group:
     location: str = ""        # GPS coordinates "lat, lon" for the whole roll
     location_label: str = ""  # the place picked in the search, shown instead of the numbers
     push_pull: int = 0        # stops: -3 .. +3; no control any more, kept from older sessions (EI in metadata)
+    nfr: dict = field(default_factory=dict)   # its Negativicer roll: path, name, development and the import's choices
     analyzed: bool = False
     analyzing: bool = False
     progress: float = 0.0     # 0 .. 1 while analysing
@@ -148,7 +149,8 @@ class Group:
             return "Single frames", f"{n} frame{'s' if n != 1 else ''}"
         film = self.stock["displayName"] if self.stock else "No film stock" if self.no_stock else FILM_NEEDED
         state = "  ·  analysing…" if self.analyzing else ""
-        return self.name, f"{film}  ·  {n} frame{"s" if n != 1 else ""}{state}"
+        notes = "  ·  Negativicer" if self.nfr else ""
+        return self.name, f"{film}  ·  {n} frame{"s" if n != 1 else ""}{notes}{state}"
 
 
 FILM_NEEDED = "Choose the film stock"   # a roll's card until it has one: colours and Lab print follow it (a hint, nothing waits for it)
@@ -390,6 +392,7 @@ class WorkerSignals(QObject):
     sheet = Signal(object, object)          # (group, the contact sheet's files or "ERROR: ...")
     sheet_progress = Signal(object, int, int)   # (group, frames rendered, frames in all)
     roll = Signal(object, object)           # (group, (floors, ceils, outliers) or "ERROR: ...")
+    metered = Signal(object, object)        # (photo, metering.Result | None | "ERROR: ...")
     roll_progress = Signal(object, float)   # (group, 0 .. 1 of the roll analysed)
     straighten = Signal(object, object)     # (photo, angle | None | "ERROR: ...")
     level = Signal(object, object, bool)    # (photo, angle | None | "ERROR: ...", part of the automatic conversion?)
@@ -657,7 +660,8 @@ def button(text: str, slot=None, name: str = "") -> QPushButton:
 
 # Preferences: the few choices that outlive a session (the Settings tab). Stored by macOS in
 # ~/Library/Preferences, next to the key bindings and the camera / lens presets.
-PREF_DEFAULTS = {"gpu": True, "border": True, "border_px": 80, "sync": "", "copy": "", "auto_crop_new": False, "scan_warnings": True, "flat_field": "", "light": "white", "export": "", "sheet": "", "accent": "purple", "pro": False, "vintage": False, "develop": "neutral"}
+PREF_DEFAULTS = {"gpu": True, "border": True, "border_px": 80, "sync": "", "copy": "", "auto_crop_new": False, "scan_warnings": True, "flat_field": "", "light": "white", "export": "", "sheet": "", "accent": "purple", "pro": False, "vintage": False, "develop": "neutral",
+                 "nfr_open": True, "nfr_look": ""}   # nfr_look: "color", "mono", or "" for the film's own
 
 
 def pref(key: str):
@@ -4094,6 +4098,7 @@ class MainWindow(QMainWindow):
         self.signals.sheet.connect(self.on_sheet)
         self.signals.sheet_progress.connect(self.on_sheet_progress)
         self.signals.roll.connect(self.on_roll_analyzed)
+        self.signals.metered.connect(self.on_metered)
         self.signals.roll_progress.connect(self.on_roll_progress)
         self.roll_progress = RollProgress()
         self.roll_progress.after_done = self._show_roll_progress     # then ask for a missing film stock
@@ -4905,6 +4910,7 @@ class MainWindow(QMainWindow):
             s.changed.connect(lambda _: self.on_setting_changed())
 
         right.addWidget(self._build_more())               # collapsed sliders
+        right.addWidget(self._build_nfr())                # the Negativicer notes of the frame, if it has any
 
         right.addStretch(1)
 
@@ -5360,6 +5366,159 @@ class MainWindow(QMainWindow):
             if ph is not self.current:
                 self.render_thumb(ph)
 
+    def _build_nfr(self) -> QFrame:
+        """The frame's Negativicer notes: the phone's picture of the scene and what was set. Folds like Refine."""
+        p, lay = panel()
+        self.nfr_btn = FadeButton("Negativicer")         # the whole header row is the switch
+        self.nfr_btn.setCheckable(True)
+        self.nfr_btn.setObjectName("fold")
+        self.nfr_btn.setCursor(Qt.PointingHandCursor)
+        self.nfr_title = QLabel("")
+        self.nfr_title.setObjectName("hint")
+        self.nfr_chevron = Chevron()
+        self.nfr_chevron.clicked.connect(lambda _=False: self.nfr_btn.toggle())
+        row = QHBoxLayout()
+        row.setSpacing(0)
+        row.addWidget(self.nfr_btn, 1)
+        row.addWidget(self.nfr_title)
+        row.addSpacing(8)
+        row.addWidget(self.nfr_chevron)
+        lay.addLayout(row)
+
+        self.nfr_body = QWidget()
+        body = QVBoxLayout(self.nfr_body)
+        body.setContentsMargins(0, 8, 0, 0)
+        body.setSpacing(10)
+        self.nfr_look = SlideTabs(["Colour", "Monochrome"])
+        self.nfr_look.setToolTip("Show the phone's picture in colour or in black and white")
+        self.nfr_look.chosen.connect(self._nfr_look_chosen)
+        body.addWidget(self.nfr_look)
+        self.nfr_picture = QLabel()
+        self.nfr_picture.setAlignment(Qt.AlignCenter)
+        body.addWidget(self.nfr_picture)
+        self.nfr_notes = QLabel("")
+        self.nfr_notes.setWordWrap(True)
+        self.nfr_notes.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        body.addWidget(self.nfr_notes)
+        meter_row = QHBoxLayout()
+        self.nfr_meter = QPushButton("Meter This Frame")
+        self.nfr_meter.setToolTip("Set Exposure and Contrast so the print shows what was metered as the meter placed it")
+        self.nfr_meter.clicked.connect(lambda: self.meter_frames([self.current] if self.current else []))
+        self.nfr_meter_roll = QPushButton("Whole Roll")
+        self.nfr_meter_roll.setToolTip("Meter every frame of the roll that has Negativicer notes")
+        self.nfr_meter_roll.clicked.connect(
+            lambda: self.meter_frames([ph for ph in self.group.photos if ph.exif.get("nfr_frame")] if self.group else []))
+        meter_row.addWidget(self.nfr_meter, 1)
+        meter_row.addWidget(self.nfr_meter_roll)
+        body.addLayout(meter_row)
+        lay.addWidget(self.nfr_body)
+
+        def fold(open_: bool):
+            set_pref("nfr_open", open_)
+            self.nfr_chevron.setChecked(open_)
+            self.nfr_chevron.update()
+            self.nfr_body.setVisible(open_)
+        self.nfr_btn.toggled.connect(fold)
+        self.nfr_btn.setChecked(pref("nfr_open"))
+        fold(pref("nfr_open"))
+
+        self.nfr_panel = p
+        self._nfr_rolls: dict[str, nfr.Roll | None] = {}       # read once per file
+        p.setVisible(False)
+        return p
+
+    def _nfr_look_chosen(self, i: int):
+        set_pref("nfr_look", "mono" if i else "color")
+        self.show_nfr_frame()
+
+    def _nfr_roll(self, g: Group | None) -> "nfr.Roll | None":
+        path = (g.nfr.get("path") or "") if g else ""
+        if not path:
+            return None
+        if path not in self._nfr_rolls:
+            try:
+                self._nfr_rolls[path] = nfr.read(Path(path))
+            except (OSError, ValueError):
+                self._nfr_rolls[path] = None             # moved or gone: the panel stays hidden
+        return self._nfr_rolls[path]
+
+    def show_nfr_frame(self):
+        p = self.current
+        roll = self._nfr_roll(p.group) if p else None
+        f = roll.frame(int(p.exif.get("nfr_frame") or 0)) if roll else None
+        self.nfr_panel.setVisible(f is not None)
+        if f is None:
+            return
+        self.nfr_title.setText(f"{roll.name}  ·  #{f.number}")
+        mono = pref("nfr_look") == "mono" or (not pref("nfr_look") and roll.film_type == "bw")
+        self.nfr_look.select(1 if mono else 0, animate=False)
+        img = QImage()
+        data = nfr.preview(roll, f)
+        if data and img.loadFromData(data):
+            pix = QPixmap.fromImage(img.convertToFormat(QImage.Format_Grayscale8) if mono else img)
+            w = RIGHT_W - SCROLL_ROOM - 40
+            self.nfr_picture.setPixmap(pix.scaled(w, w, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            self.nfr_picture.setVisible(True)
+        else:
+            self.nfr_picture.setVisible(False)
+        zones = ", ".join(f"Zone {z:g}" for *_xy, z, _got in f.points if z is not None)
+        meter = f"{f.deviation:+.1f} stops from the meter" if f.deviation is not None else ""
+        rows = [("Taken", f.taken), ("Exposure", f.exposure), ("Metered", meter), ("Spots", zones),
+                ("Lens", f.lens or roll.lens), ("Place", f.place or f.gps),
+                ("Title", f.title)] if not f.blank else [("Frame", "blank: left out of the roll's analysis")]
+        self.nfr_meter.setEnabled(not f.blank and (f.deviation is not None or bool(f.points)))
+        muted = COLORS["muted"]
+        self.nfr_notes.setText("<table>" + "".join(
+            f"<tr><td style='color:{muted}; padding-right:10px'>{k}</td><td>{v}</td></tr>" for k, v in rows if v) + "</table>")
+
+    def _nfr_landscape(self, roll: "nfr.Roll", f: "nfr.Frame") -> bool | None:
+        """Whether the film frame in the phone's picture lies landscape, or None when unknown."""
+        img = QImage()
+        data = nfr.preview(roll, f)
+        if not data or not img.loadFromData(data):
+            return None
+        fx, fy, fw, fh = f.image_frame or (0, 0, 1, 1)
+        return fw * img.width() >= fh * img.height()
+
+    def meter_frames(self, photos: list):
+        """Exposure and Contrast from each frame's Negativicer metering (metering.fit), in the background."""
+        todo = []
+        for p in photos:
+            roll = self._nfr_roll(p.group)
+            f = roll.frame(int(p.exif.get("nfr_frame") or 0)) if roll else None
+            if f is not None and not f.blank and (f.deviation is not None or f.points):
+                todo.append((p, f, self._nfr_landscape(roll, f)))
+        if not todo:
+            self.statusBar().showMessage("No metering to use: the frame has no Negativicer reading.", 4000)
+            return
+        self.statusBar().showMessage(f"Metering {len(todo)} frame{'s' if len(todo) > 1 else ''}…")
+        for p, f, landscape in todo:
+            st, path = p.settings.copy(), p.path
+
+            def job(st=st, path=path, f=f, landscape=landscape):
+                try:
+                    return metering.fit(path, st, f, landscape)
+                except Exception as err:
+                    return f"ERROR: {err}"
+            self.pool.start(Job(job, lambda r, p=p: self.signals.metered.emit(p, r)))
+
+    def on_metered(self, p: Photo, result):
+        if isinstance(result, str):
+            self.statusBar().showMessage(f"{p.path.name}: metering failed ({result[7:]})")
+            return
+        if result is None:
+            return
+        p.settings.exposure, p.settings.contrast = result.exposure, result.contrast
+        if p is self.current:
+            self.load_controls(p.settings)
+            self.edited()
+        else:
+            self._commit_history(p)
+            self.render_thumb(p)
+        note = f" Spots not used: {result.note}." if result.note else ""
+        self.statusBar().showMessage(f"{p.path.name}: {result.how}, Exposure {result.exposure * engine.EXPOSURE_STOPS:+.1f}, "
+                                     f"Contrast {result.contrast:.2f}.{note}", 6000)
+
     def _build_more(self) -> QFrame:
         """A panel whose header button folds the extra sliders open/closed."""
         p, lay = panel()
@@ -5634,6 +5793,13 @@ class MainWindow(QMainWindow):
         self.overlay.hide()
         self.set_tab(0)
         paths = [Path(u.toLocalFile()) for u in e.mimeData().urls()]
+        notes = [p for p in paths if nfr.is_roll_file(p)]
+        if notes and len(notes) == len(paths):            # only a Negativicer roll: it belongs to the roll on screen
+            if self.group and self.group.kind == "roll":
+                self.import_nfr(self.group, notes[0])
+            else:
+                self.statusBar().showMessage("Select a roll first, then drop its Negativicer file on it.")
+            return
         if self._overlay_side(e) == "roll":
             self.add_rolls(paths)
         else:
@@ -5662,21 +5828,161 @@ class MainWindow(QMainWindow):
     def add_rolls(self, paths: list[Path]):
         """Each dropped folder is one roll; loose files dropped together are one roll."""
         folders = [p for p in paths if p.is_dir()]
-        files = [p for p in paths if not p.is_dir()]
-        batches = [(f.name, self._images_in([f])) for f in folders]
+        files = [p for p in paths if not p.is_dir() and not nfr.is_roll_file(p)]
+        notes = [p for p in paths if nfr.is_roll_file(p)]
+        batches = [(f.name, self._images_in([f]), nfr.find(f)) for f in folders]
         if files:
-            batches.append((files[0].parent.name, self._images_in(files)))
-        last = None
-        for name, imgs in batches:
+            batches.append((files[0].parent.name, self._images_in(files), notes[0] if notes else nfr.find(files[0].parent)))
+        elif notes and len(batches) == 1:
+            batches[0] = (*batches[0][:2], notes[0])           # a folder and its roll file dropped together
+        last, found = None, []
+        for name, imgs, note in batches:
             if not imgs:
                 continue
             g = Group(kind="roll", name=name or "Roll")
             self._add_group(g, imgs)
             last = g
+            if note:
+                found.append((g, note))
         if last:
             self.show_group(last)
+            for g, note in found:                              # after the window shows the roll
+                QTimer.singleShot(0, lambda g=g, note=note: self.import_nfr(g, note, rename=True))
         else:
             self.statusBar().showMessage("No images found in what you dropped.")
+
+    # ----- Negativicer -------------------------------------------------------
+    NFR_FILTER = "Negativicer roll (*.nfr *.nfr.json *.negativicer)"
+
+    def open_nfr_roll(self):
+        """+ › Add Roll from Negativicer: the roll file first, then the folder of its scans."""
+        path, _ = QFileDialog.getOpenFileName(self, "Choose the Negativicer roll", "", self.NFR_FILTER)
+        if not path:
+            return
+        folder = QFileDialog.getExistingDirectory(self, "Choose the folder of the roll's scans", str(Path(path).parent))
+        if not folder:
+            return
+        imgs = self._images_in([Path(folder)])
+        if not imgs:
+            self.statusBar().showMessage("No images found in that folder.")
+            return
+        g = Group(kind="roll", name=Path(folder).name or "Roll")
+        self._add_group(g, imgs)
+        self.show_group(g)
+        QTimer.singleShot(0, lambda: self.import_nfr(g, Path(path), rename=True))
+
+    def import_nfr(self, g: Group, path: Path | None = None, rename: bool = False):
+        """Pair a roll's scans with the frames of a Negativicer roll and fill in what it noted.
+        Without `path`: the roll's file from last time, or one picked now."""
+        if path is None:
+            known = Path(g.nfr.get("path", "")) if g.nfr.get("path") else None
+            if known and known.exists():
+                path = known
+            else:
+                start = str(g.photos[0].path.parent) if g.photos else ""
+                picked, _ = QFileDialog.getOpenFileName(self, "Choose the Negativicer roll", start, self.NFR_FILTER)
+                if not picked:
+                    return
+                path = Path(picked)
+        try:
+            roll = nfr.read(path)
+        except (OSError, ValueError) as err:
+            QMessageBox.warning(self, "Negativicer Roll", f"{path.name} could not be read.\n\n{err}")
+            return
+        def picture(p: Photo):
+            """The frame's conversion, else its negative turned positive, read now if not loaded yet."""
+            if p.thumb is not None:
+                return to_pixmap(p.thumb)
+            neg = p.neg if p.neg is not None else engine.negative_preview(p.path, p.settings, 240)
+            return to_pixmap(255 - neg) if neg is not None else None
+        scans = [(p.path.name, lambda p=p: picture(p)) for p in g.photos]
+        from .nfr_dialog import NfrDialog
+        same = g.nfr.get("path") == str(path)
+        dlg = NfrDialog(self, roll, scans, g.nfr if same else None)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        self.apply_nfr(g, roll, {**dlg.state(), "mapping": dlg.mapping()})
+        if rename and roll.name:
+            self.rename_group(g, roll.name)
+
+    def apply_nfr(self, g: Group, roll: "nfr.Roll", state: dict):
+        """Fill in a roll and its frames from a Negativicer roll. A detail typed by hand stays unless
+        state["replace"]; values the previous import wrote are taken back first."""
+        parts, replace, mapping = set(state["parts"]), bool(state["replace"]), state["mapping"]
+
+        def roll_value(attr: str, value):
+            if value and (replace or not getattr(g, attr)):
+                setattr(g, attr, value)
+        if "film" in parts and state.get("stock_id") and (replace or not g.film_chosen):
+            g.no_stock = False
+            self._set_roll_stock(g, state["stock_id"])
+        if "gear" in parts:
+            roll_value("camera", roll.camera)
+            roll_value("lens", roll.lens)
+        if "when" in parts:
+            roll_value("date", roll.date)
+            if replace or not g.location:             # the roll's place: where its first frame was taken
+                first = next((f for f in roll.frames if f.gps), None)
+                if first:
+                    g.location, g.location_label = first.gps, first.place
+        if "development" in parts:
+            roll_value("push_pull", roll.push_pull)
+        paired = 0
+        for p in g.photos:
+            for k, v in (p.exif.pop("nfr_values", None) or {}).items():
+                if p.exif.get(k) == v:
+                    p.exif.pop(k)
+            p.exif.pop("nfr_frame", None)
+            p.exif.pop("nfr_blank", None)
+            for k, v in (p.exif.pop("nfr_tone", None) or {}).items():     # the last import's development start
+                setattr(p.settings, k, getattr(p.settings, k) - v if k == "shadow_tone" else getattr(p.settings, k) / v)
+            f = roll.frame(mapping.get(p.path.name, 0))
+            if f is None:
+                continue
+            paired += 1
+            p.exif["nfr_frame"] = f.number
+            if f.blank:
+                p.exif["nfr_blank"] = True
+            if "development" in parts and not f.blank:
+                tone = metering.development_start(roll.push_pull)
+                for k, v in tone.items():
+                    setattr(p.settings, k, getattr(p.settings, k) + v if k == "shadow_tone" else getattr(p.settings, k) * v)
+                if tone:
+                    p.exif["nfr_tone"] = tone
+                    self._commit_history(p)
+                    self.render_thumb(p)
+            values = {}
+            if "when" in parts:
+                values.update(capture_date=f.taken, gps=f.gps)
+            if "gear" in parts and f.lens and f.lens != g.lens:
+                values["lens_model"] = f.lens
+            if "exposure" in parts:
+                values["exposure"] = f.exposure
+            written = {k: v for k, v in values.items() if v and (replace or not p.exif.get(k))}
+            if "gps" in written:
+                p.exif.pop("gps_label", None)
+                if f.place:
+                    p.exif["gps_label"] = f.place
+            p.exif.update(written)
+            p.exif["nfr_values"] = written
+        self._nfr_rolls[str(roll.path)] = roll
+        blanks_before = {ph for ph in g.photos if ph.exif.get("nfr_blank")}
+        g.nfr = {"path": str(roll.path), "name": roll.name,
+                 "development": roll.development if "development" in parts else {},
+                 **{k: v for k, v in state.items() if k != "mapping"}}
+        if {ph for ph in g.photos if ph.exif.get("nfr_blank")} != blanks_before and g.analyzed:
+            self.analyze_roll(g)                       # blank frames in or out: the roll is measured again
+        if "metering" in parts:
+            if g.analyzed and not g.analyzing:
+                self.meter_frames([ph for ph in g.photos if ph.exif.get("nfr_frame")])
+            else:
+                g.nfr["meter_pending"] = True          # on the roll's baseline, once it is measured
+        self._refresh_group_item(g)
+        if g is self.group:
+            self._show_roll_details(g)
+        self.refresh_exif()
+        self.show_nfr_frame()
+        self.statusBar().showMessage(f"Negativicer {roll.name}: {paired} of {len(g.photos)} scans paired with a frame.", 5000)
 
     def add_frames(self, paths: list[Path]):
         imgs = self._images_in(paths)
@@ -5792,6 +6098,7 @@ class MainWindow(QMainWindow):
         m = QMenu(self)
         if g.kind == "roll":
             m.addAction("Contact Sheet…", lambda: self.open_contact_sheet(g))
+            m.addAction("Negativicer Roll…" if g.nfr else "Import Negativicer Roll…", lambda: self.import_nfr(g))
             m.addSeparator()
         m.addAction("Remove Roll from List…" if g.kind == "roll" else "Remove All Single Frames from List…",
                     lambda: self.confirm_remove_group(g))
@@ -5909,7 +6216,7 @@ class MainWindow(QMainWindow):
         from dataclasses import asdict
         return {"pid": os.getpid(), "groups": [
             {"kind": g.kind, "name": g.name, "stock_id": g.stock_id, "no_stock": g.no_stock, "camera": g.camera, "lens": g.lens, "date": g.date,
-             "location": g.location, "location_label": g.location_label, "push_pull": g.push_pull,
+             "location": g.location, "location_label": g.location_label, "push_pull": g.push_pull, "nfr": g.nfr,
              "photos": [{"path": str(ph.path), "settings": asdict(ph.settings), "exif": ph.exif} for ph in g.photos]}
             for g in self.groups]}
 
@@ -6053,7 +6360,7 @@ class MainWindow(QMainWindow):
             if not entries:
                 continue
             g = Group(kind=gd.get("kind", "frames"), name=gd.get("name", "Roll"))
-            for k in ("stock_id", "no_stock", "camera", "lens", "date", "location", "location_label", "push_pull"):
+            for k in ("stock_id", "no_stock", "camera", "lens", "date", "location", "location_label", "push_pull", "nfr"):
                 setattr(g, k, gd.get(k, getattr(g, k)))
             self._add_group(g, [])
             for e in entries:
@@ -6330,7 +6637,7 @@ class MainWindow(QMainWindow):
         cancels the one running: it stops at its next frame and its result is dropped."""
         if g.kind != "roll" or not g.photos:
             return
-        members = [ph for ph in g.photos if not ph.failed]
+        members = [ph for ph in g.photos if not ph.failed and not ph.exif.get("nfr_blank")]   # a blank frame says nothing about the film
         frames = [(ph.path, ph.settings.copy()) for ph in members]
         if not frames:
             return
@@ -6438,6 +6745,8 @@ class MainWindow(QMainWindow):
             self._refresh_group_item(g)
             self._update_roll_status(g)
             self._show_roll_progress()            # a film chosen meanwhile: the line stops asking for it
+            if g.nfr.pop("meter_pending", False):
+                self.meter_frames([ph for ph in g.photos if ph.exif.get("nfr_frame")])
             return
         g.analyzing = False
         if g not in self.groups:
@@ -6469,6 +6778,8 @@ class MainWindow(QMainWindow):
                 self._show_roll_progress()        # another roll is still going, or this one still converting
             else:
                 self.roll_progress.show_done(g.name)
+            if g.nfr.pop("meter_pending", False):
+                self.meter_frames([ph for ph in g.photos if ph.exif.get("nfr_frame")])
         self._refresh_group_item(g)
         self._update_roll_status(g)
 
@@ -6748,6 +7059,7 @@ class MainWindow(QMainWindow):
             self._show_negative(p)
         self.request_preview()                        # sharp, from the prepared decode when there is one
         self.refresh_exif()
+        self.show_nfr_frame()
         if self.current.note is None:             # checked once per frame, quietly, off the UI thread
             p = self.current
             p.note = ""
@@ -7626,6 +7938,7 @@ class MainWindow(QMainWindow):
         """Everything written into this frame's exported file."""
         f = {k: self.exif_value(p, k) for k in exif_panel.KEYS}
         f["push_pull"] = p.group.push_pull if p.group else 0
+        f.update((p.group.nfr.get("development") or {}) if p.group else {})
         return f
 
     def refresh_exif(self):
@@ -7647,6 +7960,8 @@ class MainWindow(QMainWindow):
         n = len(ps)
         info = (f"{n} frames" if n > 1 else
                 f"Frame {self.photos.index(ps[0]) + 1}" if ps[0] in self.photos else ps[0].path.stem)
+        if n == 1 and ps[0].exif.get("nfr_frame"):
+            info += f"  ·  Negativicer #{ps[0].exif['nfr_frame']}"
         self.exif_panel.show_values(info, values)
 
     def on_exif_edited(self, key: str, value):
@@ -8747,6 +9062,9 @@ class MainWindow(QMainWindow):
         roll.setToolTip("A folder of one film: its frames share a colour baseline and the roll's details")
         frames = m.addAction("Add Frames…", self.open_frames)
         frames.setToolTip("Loose pictures, each converted on its own")
+        m.addSeparator()
+        neg = m.addAction("Add Roll from Negativicer…", self.open_nfr_roll)
+        neg.setToolTip("A roll logged in the Negativicer app (.nfr): its scans get the film, camera, dates and places of the log")
         m.setToolTipsVisible(True)
         m.exec(self.add_btn.mapToGlobal(QPoint(0, self.add_btn.height() + 4)))
 
