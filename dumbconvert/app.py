@@ -5463,7 +5463,10 @@ class MainWindow(QMainWindow):
             self.nfr_picture.setVisible(False)
         zones = ", ".join(f"Zone {z:g}" for *_xy, z, _got in f.points if z is not None)
         meter = f"{f.deviation:+.1f} stops from the meter" if f.deviation is not None else ""
-        rows = [("Taken", f.taken), ("Exposure", f.exposure), ("Metered", meter), ("Spots", zones),
+        shutter = f"measured {nfr._shutter(f.shutter_measured)}" if f.shutter_measured else ""
+        develop = f"N{f.zone_development:+d}" if f.zone_development else ""
+        rows = [("Taken", f.taken), ("Exposure", f.exposure), ("Shutter", shutter), ("Filters", ", ".join(f.filters)),
+                ("Metered", meter), ("Spots", zones), ("Developed", develop),
                 ("Lens", f.lens or roll.lens), ("Place", f.place or f.gps),
                 ("Title", f.title)] if not f.blank else [("Frame", "blank: left out of the roll's analysis")]
         self.nfr_meter.setEnabled(not f.blank and (f.deviation is not None or bool(f.points)))
@@ -6498,6 +6501,7 @@ class MainWindow(QMainWindow):
         self.stock_box.setCurrentIndex(max(self.stock_box.findData(g.stock_id), 0))
         if not g.stock_id:                            # not chosen yet: the placeholder, free to type
             self.stock_box.lineEdit().setText("No film stock" if g.no_stock else "")
+        self.stock_box.lineEdit().setCursorPosition(0)   # a long name shows its start, not its end
         self._refresh_stock_needed()
         self.camera_edit.set_value(g.camera)
         self.lens_edit.set_value(g.lens)
@@ -6565,6 +6569,7 @@ class MainWindow(QMainWindow):
             self._set_roll_stock(g, stock_id)
         if not stock_id:
             self.stock_box.lineEdit().setText("No film stock")
+        self.stock_box.lineEdit().setCursorPosition(0)
         self._refresh_stock_needed()
 
     def _refresh_stock_needed(self):

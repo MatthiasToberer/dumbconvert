@@ -11,7 +11,8 @@ zone VII 72 % (zone = 5 + log2(Y / 0.18), Y the linear luminance of the rendered
     cropped differently from the phone's picture) and nothing is changed.
   * Without usable spots, the deviation from the meter (nfr.Frame.deviation): the light averaged over the
     middle of the frame, as a reflected-light meter sees it, prints that many zones off middle grey
-    (an intended dark frame stays dark).
+    (an intended dark frame stays dark). A B&W colour filter's darkening of the middle (by the reference
+    picture's colours) and N+/N- development move that target too.
 
 Each fit renders the frame, measures and corrects, a few times over: the print curves are not straight.
 """
@@ -23,6 +24,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from . import engine
+from .nfr import developed
 
 RENDER_EDGE = 600          # px, long edge of the renders measured
 ROUNDS = 5                 # render, measure, correct: at most this often
@@ -124,7 +126,9 @@ def fit(path, st: engine.Settings, frame, picture_landscape: bool | None, render
             h, w = y.shape
             mh, mw = int(h * (1 - CENTRE) / 2), int(w * (1 - CENTRE) / 2)
             got = float(zone_of(np.mean(y[mh:h - mh, mw:w - mw])))   # a meter averages the light it sees
-            shift, spread = 5.0 + frame.deviation - got, 0.0
+            target = developed(5.0 + frame.deviation + getattr(frame, "filter_shift", 0.0),
+                               getattr(frame, "zone_development", 0))
+            shift, spread = target - got, 0.0
             off = abs(shift)
         if off < CLOSE_ENOUGH:
             break

@@ -12,6 +12,7 @@ How a roll's scans pair with its frames (`match`):
 `offset` moves every scan that many frames on (a leader or a test shot scanned first).
 """
 
+import io
 import json
 import math
 import re
@@ -46,6 +47,10 @@ class Frame:
     # spot readings: (x, y, size, zone wanted or None, zone it got on the film or None); x, y, size 0..1 of the picture
     points: list = field(default_factory=list)
     image_frame: tuple | None = None  # (x, y, w, h): the part of the reference picture the film frame covers
+    shutter_measured: float | None = None   # seconds the shutter really gave, when the camera's or lens's was measured
+    filters: list = field(default_factory=list)   # the filters' names
+    zone_development: int = 0         # the roll's Zone System development: 1 for N+1, -1 for N-1
+    filter_shift: float = 0.0         # stops a B&W colour filter darkens (-) the metered middle beyond its factor
 
     def summary(self) -> str:
         if self.blank:
@@ -131,12 +136,16 @@ def read(path: Path) -> Roll:
 
 def preview(roll: Roll, frame: Frame) -> bytes | None:
     """The frame's reference picture (JPEG), or None."""
-    if not frame.image or not zipfile.is_zipfile(roll.path):
+    return _read_member(roll.path, frame.image)
+
+
+def _read_member(path: Path, image: str) -> bytes | None:
+    if not image or not zipfile.is_zipfile(path):
         return None
     try:
-        with zipfile.ZipFile(roll.path) as z:
+        with zipfile.ZipFile(path) as z:
             names = z.namelist()
-            member = next((n for n in names if n == frame.image or n.endswith("/" + frame.image)), None)
+            member = next((n for n in names if n == image or n.endswith("/" + image)), None)
             return z.read(member) if member else None
     except (OSError, zipfile.BadZipFile, KeyError):
         return None
@@ -232,9 +241,86 @@ def _reciprocity_seconds(seconds: float, reciprocity: dict) -> float:
     return seconds
 
 
-def _points(points, size_key: str, ev_at_iso, set_ev: float | None) -> list:
+def _shutter_table(*measurements) -> dict:
+    """Marked speed -> the mean of what was measured, from camera and lens shutterMeasurements (later wins)."""
+    table = {}
+    for ms in measurements:
+        for m in ms or ():
+            if not isinstance(m, dict):
+                continue
+            nominal = _num(m.get("nominalSeconds"))
+            got = [v for v in (_num(x) for x in m.get("measuredSeconds") or ()) if v and v > 0]
+            if nominal and nominal > 0 and got:
+                table[nominal] = sum(got) / len(got)
+    return table
+
+
+def _measured_seconds(seconds: float, table: dict) -> float | None:
+    """What the shutter really gave at the marked `seconds`, when that speed was measured (within 5 %)."""
+    near = min(table, key=lambda n: abs(math.log(n / seconds)), default=None)
+    return table[near] if near and abs(math.log(near / seconds)) < 0.05 else None
+
+
+def developed(zone: float, n: int) -> float:
+    """Where a zone lands with N+n development: the shadows stay, the highlights move a zone per N at
+    zone VII (Zone System: N+1 makes VII a VIII)."""
+    return zone if not n or zone <= 3 else 3 + (zone - 3) * (1 + 0.25 * n)
+
+
+# B&W colour filters: what each passes of red, green and blue light (relative), found by name
+_FILTER_COLOURS = (
+    (("yellow", "gelb", "jaune", "amarillo", "y2", "y48", "#8", "k2"), (1.0, 0.95, 0.35)),
+    (("orange", "naranja", "o56", "#21", "#16"), (1.0, 0.55, 0.08)),
+    (("red", "rot", "rouge", "rojo", "r60", "#25", "#29"), (1.0, 0.12, 0.02)),
+    (("green", "grün", "gruen", "vert", "verde", "x1", "#11", "#58"), (0.35, 1.0, 0.35)),
+    (("blue", "blau", "bleu", "azul", "#47", "#80"), (0.3, 0.6, 1.0)),
+)
+_PAN = (0.3, 0.45, 0.25)          # a panchromatic film's sensitivity to red, green and blue, roughly
+
+
+def filter_colour(name: str) -> tuple | None:
+    words = re.findall(r"#?[a-zäöüé0-9]+", name.lower())
+    for keys, passes in _FILTER_COLOURS:
+        if any(w in keys for w in words):
+            return passes
+    return None
+
+
+def _filter_stops(rgb, passes) -> float:
+    """Stops a colour filter darkens light of this colour (linear r, g, b) beyond what it takes from grey."""
+    seen = sum(w * c for w, c in zip(_PAN, rgb))
+    through = sum(w * t * c for w, t, c in zip(_PAN, passes, rgb))
+    grey = sum(w * t for w, t in zip(_PAN, passes)) / sum(_PAN)
+    if seen <= 1e-6 or through <= 1e-6:
+        return 0.0
+    return max(-3.0, min(3.0, math.log2(through / seen / grey)))
+
+
+def _picture(data: bytes | None):
+    """The reference picture as linear RGB (numpy, 0..1), or None."""
+    if not data:
+        return None
+    try:
+        import numpy as np
+        from PIL import Image
+        img = Image.open(io.BytesIO(data)).convert("RGB")
+        img.thumbnail((400, 400))
+        c = np.asarray(img, np.float32) / 255.0
+        return np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+    except (OSError, ValueError, ImportError):
+        return None
+
+
+def _mean_rgb(pic, x0: float, y0: float, x1: float, y1: float):
+    h, w, _ = pic.shape
+    patch = pic[max(int(y0 * h), 0):max(int(y1 * h), int(y0 * h) + 1), max(int(x0 * w), 0):max(int(x1 * w), int(x0 * w) + 1)]
+    return tuple(float(v) for v in patch.reshape(-1, 3).mean(axis=0)) if patch.size else None
+
+
+def _points(points, size_key: str, ev_at_iso, set_ev: float | None, got_at=None) -> list:
     """`ev_at_iso(point)`: the point's reading at the film's ISO. The zone it got is 5 plus how much
-    brighter it read than the exposure set (one zone per stop)."""
+    brighter it read than the exposure set (one zone per stop); `got_at(zone, x, y)` corrects it for
+    the development and a colour filter."""
     out = []
     for pt in points or ():
         if not isinstance(pt, dict):
@@ -243,7 +329,10 @@ def _points(points, size_key: str, ev_at_iso, set_ev: float | None) -> list:
         if x is None or y is None or not (0 <= x <= 1 and 0 <= y <= 1):
             continue
         ev = ev_at_iso(pt)
-        got = round(5 + ev - set_ev, 2) if ev is not None and set_ev is not None else None
+        got = 5 + ev - set_ev if ev is not None and set_ev is not None else None
+        if got is not None and got_at:
+            got = got_at(got, x, y)
+        got = round(got, 2) if got is not None else None
         out.append((x, y, _num(pt.get(size_key)) or 0.03, _num(pt.get("zone")), got))
     return out
 
@@ -257,7 +346,9 @@ def _from_nfr(path: Path, data: dict, name: str) -> Roll:
     film = data.get("film") if isinstance(data.get("film"), dict) else {}
     dev = data.get("development") if isinstance(data.get("development"), dict) else {}
     lenses = {str(x.get("id")): x for x in data.get("lenses") or () if isinstance(x, dict)}
-    filters = {str(x.get("id")): _num(x.get("factorEV")) or 0.0 for x in data.get("filters") or () if isinstance(x, dict)}
+    filters = {str(x.get("id")): x for x in data.get("filters") or () if isinstance(x, dict)}
+    zone_dev = round(_num(dev.get("zoneDevelopment")) or 0)
+    bw = _NFR_TYPES.get(str(film.get("type") or "").lower()) == "bw"
     reciprocity = film.get("reciprocity") if isinstance(film.get("reciprocity"), dict) else {}
     # NFR 1.1 defines the compensation's sign (+ = more light); Negativicer wrote 1.0 files the other way round
     generator = data.get("generator") if isinstance(data.get("generator"), dict) else {}
@@ -271,11 +362,30 @@ def _from_nfr(path: Path, data: dict, name: str) -> Roll:
         metering = f.get("metering") if isinstance(f.get("metering"), dict) else {}
         iso = _num(f.get("iso"))
         seconds = _num(f.get("shutterSeconds"))
-        set_ev = _set_ev(f.get("aperture"), _reciprocity_seconds(seconds, reciprocity)) if seconds else None
+        # a measured shutter: the time it really gave (a leaf shutter in the lens before the camera's)
+        measured = _measured_seconds(seconds, _shutter_table(camera.get("shutterMeasurements"),
+                                                             lens.get("shutterMeasurements"))) if seconds else None
+        set_ev = _set_ev(f.get("aperture"), _reciprocity_seconds(measured or seconds, reciprocity)) if seconds else None
+        used = [filters[str(i)] for i in f.get("filterIds") or () if str(i) in filters]
         if set_ev is not None:
-            set_ev += sum(filters.get(str(i), 0.0) for i in f.get("filterIds") or ())   # a filter takes light away
+            set_ev += sum(_num(x.get("factorEV")) or 0.0 for x in used)   # a filter takes light away
         to_iso = (lambda pt, iso=iso: _num(pt.get("ev100")) + math.log2(iso / 100)
                   if iso and _num(pt.get("ev100")) is not None else None)
+        # a colour filter on B&W film darkens its complementary colours: by the reference picture's colours
+        colours = [c for c in (filter_colour(str(x.get("name") or "")) for x in used) if c] if bw else []
+        pic = _picture(_read_member(path, str(f.get("image") or ""))) if colours and not f.get("blank") else None
+        frame_box = _image_frame(f.get("imageFrame")) or (0.0, 0.0, 1.0, 1.0)
+
+        def shift_at(x0, y0, x1, y1, pic=pic, colours=colours):
+            rgb = _mean_rgb(pic, x0, y0, x1, y1) if pic is not None else None
+            return sum(_filter_stops(rgb, c) for c in colours) if rgb else 0.0
+
+        def got_at(zone, x, y, size=0.03, shift_at=shift_at):
+            return developed(zone + shift_at(x - size, y - size, x + size, y + size), zone_dev)
+
+        fx, fy, fw, fh = frame_box
+        m = (1 - 0.6) / 2                              # the middle a meter averages (metering.CENTRE)
+        centre_shift = shift_at(fx + fw * m, fy + fh * m, fx + fw * (1 - m), fy + fh * (1 - m))
         frames.append(Frame(
             number=int(f["number"]), blank=bool(f.get("blank")),
             taken=_local_time(f["takenAt"]) if f.get("takenAt") else "",
@@ -286,8 +396,10 @@ def _from_nfr(path: Path, data: dict, name: str) -> Roll:
                                                          comp_sign * (_num(f.get("exposureCompensationEV")) or 0)),
             image=str(f.get("image") or ""), title=str(f.get("title") or ""),
             deviation=None if f.get("blank") else _deviation(to_iso(metering), set_ev),
-            points=[] if f.get("blank") else _points(metering.get("points"), "size", to_iso, set_ev),
-            image_frame=_image_frame(f.get("imageFrame"))))
+            points=[] if f.get("blank") else _points(metering.get("points"), "size", to_iso, set_ev, got_at),
+            image_frame=_image_frame(f.get("imageFrame")),
+            shutter_measured=measured, filters=[str(x.get("name") or "").strip() for x in used if x.get("name")],
+            zone_development=zone_dev, filter_shift=round(centre_shift, 2)))
     frames.sort(key=lambda f: f.number)
     first_lens = next((fr.lens for fr in frames if fr.lens), "")
     title = str(roll.get("title") or "").strip()

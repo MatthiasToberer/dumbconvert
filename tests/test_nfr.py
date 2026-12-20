@@ -3,7 +3,9 @@
 The roll files are written here from the NFR specification's example; no real exports in the repository.
 """
 
+import io
 import json
+import math
 import sys
 import unittest
 import zipfile
@@ -206,6 +208,59 @@ class MeteringTest(unittest.TestCase):
         f = nfr.read(write_nfr(TMP / "nfr" / "spots2.nfr", doc)).frame(1)
         self.assertAlmostEqual(f.deviation, -1.97, places=2)
         self.assertEqual([(p[3], p[4]) for p in f.points], [(3.0, 1.03), (7.0, 5.03)])   # 5 + (7 + 2) - 12.97
+
+    def test_a_measured_shutter_gives_its_real_time(self):
+        doc = roll_doc(1)
+        doc["frames"][0].update(shutterSeconds=1 / 250, aperture=8, iso=400, metering={"ev100": 12.0})
+        doc["camera"]["shutterMeasurements"] = [{"nominalSeconds": 1 / 250, "measuredSeconds": [1 / 180, 1 / 180]}]
+        f = nfr.read(write_nfr(TMP / "nfr" / "shutter.nfr", doc)).frame(1)
+        self.assertAlmostEqual(f.shutter_measured, 1 / 180)
+        self.assertAlmostEqual(f.deviation, 14 - math.log2(64 * 180), places=2)   # set EV from 1/180, not 1/250
+        doc["lenses"][0]["shutterMeasurements"] = [{"nominalSeconds": 1 / 250, "measuredSeconds": [1 / 300]}]
+        f = nfr.read(write_nfr(TMP / "nfr" / "leaf.nfr", doc)).frame(1)
+        self.assertAlmostEqual(f.shutter_measured, 1 / 300)                      # the lens's leaf shutter wins
+        doc["frames"][0]["shutterSeconds"] = 1 / 60
+        self.assertIsNone(nfr.read(write_nfr(TMP / "nfr" / "unmeasured.nfr", doc)).frame(1).shutter_measured)
+
+    def test_zone_development_moves_the_highlights(self):
+        self.assertEqual(nfr.developed(7, 1), 8)
+        self.assertEqual(nfr.developed(7, -1), 6)
+        self.assertEqual(nfr.developed(3, 2), 3)
+        doc = roll_doc(1)
+        doc["development"]["zoneDevelopment"] = 1
+        doc["frames"][0].update(shutterSeconds=1 / 125, aperture=8, iso=400,
+                                metering={"ev100": 9.0, "points": [{"ev100": 11.0, "zone": 7, "x": 0.7, "y": 0.2}]})
+        f = nfr.read(write_nfr(TMP / "nfr" / "nplus.nfr", doc)).frame(1)
+        self.assertEqual(f.zone_development, 1)
+        self.assertEqual(f.points[0][4], round(nfr.developed(5.03, 1), 2))
+
+    def test_a_colour_filter_darkens_its_opposite_colour_on_bw(self):
+        from PIL import Image
+        self.assertIsNotNone(nfr.filter_colour("Hoya Red R25A"))
+        self.assertIsNone(nfr.filter_colour("ND1000"))
+        img = Image.new("RGB", (100, 100), (90, 140, 230))                   # blue sky above
+        img.paste((128, 128, 128), (0, 50, 100, 100))                       # grey street below
+        buf = io.BytesIO()
+        img.save(buf, "JPEG")
+        doc = roll_doc(1)
+        doc["filters"] = [{"id": "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA", "name": "Red 25", "factorEV": 3}]
+        doc["frames"][0].update(filterIds=["AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"], shutterSeconds=1 / 125,
+                                aperture=8, iso=400, metering={"ev100": 9.0, "points": [
+                                    {"ev100": 12.0, "zone": 6, "x": 0.5, "y": 0.2}, {"ev100": 11.0, "zone": 5, "x": 0.5, "y": 0.8}]})
+        path = TMP / "nfr" / "red.nfr"
+        with zipfile.ZipFile(path, "w") as z:
+            z.writestr("roll.json", json.dumps(doc))
+            z.writestr("frames/01.jpg", buf.getvalue())
+        f = nfr.read(path).frame(1)
+        self.assertEqual(f.filters, ["Red 25"])
+        sky, street = f.points[0][4], f.points[1][4]
+        self.assertLess(sky, street)                   # read a stop brighter, but the red filter darkens the sky ~1.4 stops more
+        self.assertLess(f.filter_shift, 0)
+        doc["film"]["type"] = "colorNegative"          # a colour film: only the factor
+        with zipfile.ZipFile(path, "w") as z:
+            z.writestr("roll.json", json.dumps(doc))
+            z.writestr("frames/01.jpg", buf.getvalue())
+        self.assertEqual(nfr.read(path).frame(1).filter_shift, 0.0)
 
     def test_pushed_and_pulled_rolls_start_from_their_own_values(self):
         from dumbconvert import metering
