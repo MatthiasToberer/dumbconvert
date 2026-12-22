@@ -1105,6 +1105,12 @@ def _negpy_export(path: Path, st: Settings, fmt: ExportFormat, opts: ExportOptio
     return data
 
 
+def rendered_jpeg(path: Path, st: Settings, long_edge: int) -> bytes:
+    """The finished picture as an sRGB JPEG of that size, for a page it is printed on (a proof sheet)."""
+    with _export_memory((source_pixels(path) or 30_000_000) * EXPORT_BYTES_PER_PIXEL):
+        return _negpy_export(path, st, ExportFormat.JPEG, ExportOptions(size="long_edge", long_edge=long_edge))
+
+
 def _render16(path: Path, st: Settings, opts: ExportOptions, color_space: str | None = None) -> np.ndarray:
     """The finished picture as a 16-bit RGB array, in `color_space` (encoded, not linear)."""
     import io

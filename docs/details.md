@@ -229,6 +229,21 @@ edge print or upright frames in rows, black or white around the film, 150 or 300
 the roll's name, film, camera and date. Saved as JPEG (sRGB) next to the roll's exports; a roll that
 does not fit continues on a second sheet. The sheet is drawn by NegPy's contact-sheet code.
 
+## Proof sheet
+
+A sheet that shows the finished picture beside the film negative it came from: right-click a frame ›
+**Proof Sheet…**, the arrow beside **Export**, or the button in the Negativicer panel. Two kinds:
+
+- **Graphic**: a JPEG to share (4:5, 1:1 or 9:16, dark or light), with or without data.
+- **Certificate**: an A4 PDF of two pages to hand over with a print. The picture with its details, print, edition,
+  buyer and room for a signature; then the negative and the phone's picture. It is the photographer's own
+  statement and says so: nothing is verified.
+
+The negative is the photo in the roll file (NFR 1.2) when there is one, else the scan before conversion; you can
+choose. Title, place, print, edition and note start with what the roll file says and are kept with the frame; the
+buyer is not. You pick which data is shown; coordinates are off at first. The finished picture (as the Export
+window is set) and the negative (JPEG) can be saved beside the sheet as files of their own.
+
 ## The files
 
 | File | What it does |
@@ -238,6 +253,7 @@ does not fit continues on a second sheet. The sheet is drawn by NegPy's contact-
 | `dumbconvert/keys.py` | Key bindings: the list of actions, the defaults, the keyboard drawing, saving. |
 | `dumbconvert/nfr.py` | Reads Negativicer rolls (NFR and `.negativicer`) and pairs scans with their frames. |
 | `dumbconvert/nfr_dialog.py` | The window that pairs a roll's scans with the frames of a Negativicer roll. |
+| `dumbconvert/proof.py`, `proof_dialog.py` | Proof sheets: painting the graphic and the certificate, and their window. |
 | `dumbconvert/metering.py` | Exposure and contrast from a frame's metering: deviation and Zone System spots. |
 | `vendor/negpy/` | NegPy's conversion engine (a trimmed copy, changed for this app). Its `docs/PIPELINE.md` explains the colour science. |
 

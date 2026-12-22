@@ -1,7 +1,8 @@
 """Negativicer rolls: the notes a light-meter app kept while the film was shot.
 
 Reads NFR 1.x (Negative Film Roll, https://github.com/MatthiasToberer/nfr-format): a zip with
-`roll.json` at its root and a reference picture per frame, or a plain `.nfr.json`. Also reads the
+`roll.json` at its root, a reference picture and since 1.2 a photo of the developed negative per frame,
+or a plain `.nfr.json`. Also reads the
 older `.negativicer` zip of the Negativicer app. No Qt here: the dialog is in nfr_dialog.py.
 
 How a roll's scans pair with its frames (`match`):
@@ -43,6 +44,12 @@ class Frame:
     exposure: str = ""        # "1/250s f/8 ISO 800"
     image: str = ""           # reference picture, a member of the zip
     title: str = ""
+    notes: str = ""
+    negative: str = ""        # photo of the developed negative, a member of the zip: as it is, not inverted (NFR 1.2)
+    negative_turns: int = 0   # quarter turns to the left that put it upright
+    edge_number: str = ""     # the number printed on the film's edge there
+    print: str = ""           # the print made of it ("Fibre-based 30 × 40 cm")
+    edition: str = ""         # "3 of 10"
     deviation: float | None = None   # stops the film got over (+) or under (-) what the meter read, on purpose
     # spot readings: (x, y, size, zone wanted or None, zone it got on the film or None); x, y, size 0..1 of the picture
     points: list = field(default_factory=list)
@@ -68,6 +75,9 @@ class Roll:
     film_name: str = ""
     film_iso: int | None = None
     film_type: str = ""       # "bw", "color", "slide" or ""
+    edge_print: str = ""      # the film's name as printed on its edge (NFR 1.2)
+    photographer: str = ""
+    contact: str = ""
     date: str = ""            # "YYYY-MM-DD": when the roll was loaded or its first frame taken
     push_pull: int = 0        # whole stops, -3 .. +3
     development: dict = field(default_factory=dict)   # developer, process_dilution, process_time_seconds, process_temperature_c
@@ -137,6 +147,11 @@ def read(path: Path) -> Roll:
 def preview(roll: Roll, frame: Frame) -> bytes | None:
     """The frame's reference picture (JPEG), or None."""
     return _read_member(roll.path, frame.image)
+
+
+def negative(roll: Roll, frame: Frame) -> bytes | None:
+    """The photo of the frame's developed negative (JPEG), not turned upright yet, or None."""
+    return _read_member(roll.path, frame.negative)
 
 
 def _read_member(path: Path, image: str) -> bytes | None:
@@ -342,6 +357,7 @@ def _from_nfr(path: Path, data: dict, name: str) -> Roll:
     if version.split(".")[0] != _NFR_MAJOR:
         raise UnsupportedVersion(f"NFR version {version or '?'} is not supported")
     roll = data.get("roll") if isinstance(data.get("roll"), dict) else {}
+    owner = roll.get("photographer") if isinstance(roll.get("photographer"), dict) else {}
     camera = data.get("camera") if isinstance(data.get("camera"), dict) else {}
     film = data.get("film") if isinstance(data.get("film"), dict) else {}
     dev = data.get("development") if isinstance(data.get("development"), dict) else {}
@@ -358,6 +374,8 @@ def _from_nfr(path: Path, data: dict, name: str) -> Roll:
         if not isinstance(f, dict) or f.get("number") is None:
             continue
         loc = f.get("location") if isinstance(f.get("location"), dict) else {}
+        neg = f.get("negative") if isinstance(f.get("negative"), dict) else {}
+        made = f.get("print") if isinstance(f.get("print"), dict) else {}
         lens = lenses.get(str(f.get("lensId") or ""), {})
         metering = f.get("metering") if isinstance(f.get("metering"), dict) else {}
         iso = _num(f.get("iso"))
@@ -390,11 +408,15 @@ def _from_nfr(path: Path, data: dict, name: str) -> Roll:
             number=int(f["number"]), blank=bool(f.get("blank")),
             taken=_local_time(f["takenAt"]) if f.get("takenAt") else "",
             gps=_gps(loc.get("latitude"), loc.get("longitude")),
-            place=str(loc.get("name") or "").strip(),
+            place=str(loc.get("name") or f.get("place") or "").strip(),
             lens=_lens_name(lens) if lens else "",
             exposure="" if f.get("blank") else _exposure(f.get("shutterSeconds"), f.get("aperture"), f.get("iso"),
                                                          comp_sign * (_num(f.get("exposureCompensationEV")) or 0)),
-            image=str(f.get("image") or ""), title=str(f.get("title") or ""),
+            image=str(f.get("image") or ""), title=str(f.get("title") or "").strip(),
+            notes=str(f.get("notes") or "").strip(),
+            negative=str(neg.get("image") or ""), negative_turns=round(_num(neg.get("turnsLeft")) or 0) % 4,
+            edge_number=str(neg.get("edgeNumber") or "").strip(),
+            print=str(made.get("description") or "").strip(), edition=str(made.get("edition") or "").strip(),
             deviation=None if f.get("blank") else _deviation(to_iso(metering), set_ev),
             points=[] if f.get("blank") else _points(metering.get("points"), "size", to_iso, set_ev, got_at),
             image_frame=_image_frame(f.get("imageFrame")),
@@ -411,6 +433,8 @@ def _from_nfr(path: Path, data: dict, name: str) -> Roll:
         film_brand=str(film.get("brand") or "").strip(), film_name=str(film.get("name") or "").strip(),
         film_iso=int(film["boxISO"]) if film.get("boxISO") else None,
         film_type=_NFR_TYPES.get(str(film.get("type") or "").lower(), ""),
+        edge_print=str(film.get("edgePrint") or "").strip(),
+        photographer=str(owner.get("name") or "").strip(), contact=str(owner.get("contact") or "").strip(),
         date=_local_time(started)[:10] if started else "",
         push_pull=_push(dev.get("pushPullStops")),
         development=_development(dev.get("developer"), dev.get("dilution"), dev.get("timeMinutes"), dev.get("temperatureC")),

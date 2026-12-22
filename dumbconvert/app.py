@@ -24,6 +24,7 @@ Key ideas for learning Qt:
     safely on the main (UI) thread.
 """
 
+import html
 import os
 import sys
 from collections import OrderedDict
@@ -45,7 +46,7 @@ from PySide6.QtWidgets import (
     QStyledItemDelegate, QToolButton, QToolTip, QVBoxLayout, QWidget,
 )
 
-from . import engine, exif_panel, keys, metering, nfr, pro, settings
+from . import engine, exif_panel, keys, metering, nfr, pro, proof, settings
 
 APP_NAME = "DumbConvert"
 PREVIEW_SIZE = 1600   # least long edge of the live preview
@@ -391,6 +392,8 @@ class WorkerSignals(QObject):
     exported = Signal(object, object)       # (photo, output path or "ERROR: ...")
     sheet = Signal(object, object)          # (group, the contact sheet's files or "ERROR: ...")
     sheet_progress = Signal(object, int, int)   # (group, frames rendered, frames in all)
+    proof_scan = Signal(object, object)     # (photo, the scan before conversion as an array, or "ERROR: ...")
+    proof = Signal(object, object)          # (photo, what its proof sheet is made of or "ERROR: ...")
     roll = Signal(object, object)           # (group, (floors, ceils, outliers) or "ERROR: ...")
     metered = Signal(object, object)        # (photo, metering.Result | None | "ERROR: ...")
     roll_progress = Signal(object, float)   # (group, 0 .. 1 of the roll analysed)
@@ -647,6 +650,11 @@ def process_alive(pid: int) -> bool:
         return False
 
 
+def proof_edge(roll: "nfr.Roll", f: "nfr.Frame") -> str:
+    """What the film's edge says at this frame: the film's name and the frame's number, as read off the negative."""
+    return ", ".join(x for x in (roll.edge_print, f"No. {f.edge_number}" if f.edge_number else "") if x)
+
+
 def button(text: str, slot=None, name: str = "") -> QPushButton:
     b = FadeButton(text)
     if name:
@@ -660,7 +668,7 @@ def button(text: str, slot=None, name: str = "") -> QPushButton:
 
 # Preferences: the few choices that outlive a session (the Settings tab). Stored by macOS in
 # ~/Library/Preferences, next to the key bindings and the camera / lens presets.
-PREF_DEFAULTS = {"gpu": True, "border": True, "border_px": 80, "sync": "", "copy": "", "auto_crop_new": False, "scan_warnings": True, "flat_field": "", "light": "white", "export": "", "sheet": "", "accent": "purple", "pro": False, "vintage": False, "develop": "neutral",
+PREF_DEFAULTS = {"gpu": True, "border": True, "border_px": 80, "sync": "", "copy": "", "auto_crop_new": False, "scan_warnings": True, "flat_field": "", "light": "white", "export": "", "sheet": "", "proof": "", "accent": "purple", "pro": False, "vintage": False, "develop": "neutral",
                  "nfr_open": True, "nfr_look": ""}   # nfr_look: "color", "mono", or "" for the film's own
 
 
@@ -4097,6 +4105,8 @@ class MainWindow(QMainWindow):
         self.signals.exported.connect(self.on_exported)
         self.signals.sheet.connect(self.on_sheet)
         self.signals.sheet_progress.connect(self.on_sheet_progress)
+        self.signals.proof_scan.connect(self.on_proof_scan)
+        self.signals.proof.connect(self.on_proof)
         self.signals.roll.connect(self.on_roll_analyzed)
         self.signals.metered.connect(self.on_metered)
         self.signals.roll_progress.connect(self.on_roll_progress)
@@ -4208,6 +4218,8 @@ class MainWindow(QMainWindow):
         self._export_failed: list[str] = []
         self._to_trash: list = []                    # exported frames whose scans go to the Trash at the end
         self._export_dir = ""
+        self._proofs: dict = {}                       # photo -> (sheet, options, folder) while its proof sheet is made
+        self._proof_dialog = None                     # (photo, the open proof sheet window)
         self._sheets: dict = {}                       # roll -> (reveal in Finder?) while its contact sheet is made
         self.signals.straighten.connect(self.on_straightened)
         self.signals.level.connect(self.on_levelled)
@@ -5396,6 +5408,10 @@ class MainWindow(QMainWindow):
         self.nfr_picture = QLabel()
         self.nfr_picture.setAlignment(Qt.AlignCenter)
         body.addWidget(self.nfr_picture)
+        self.nfr_negative = QLabel()
+        self.nfr_negative.setAlignment(Qt.AlignCenter)
+        self.nfr_negative.setToolTip("The developed negative, photographed for the roll")
+        body.addWidget(self.nfr_negative)
         self.nfr_notes = QLabel("")
         self.nfr_notes.setWordWrap(True)
         self.nfr_notes.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -5411,6 +5427,10 @@ class MainWindow(QMainWindow):
         meter_row.addWidget(self.nfr_meter, 1)
         meter_row.addWidget(self.nfr_meter_roll)
         body.addLayout(meter_row)
+        self.nfr_proof = QPushButton("Proof Sheet…")
+        self.nfr_proof.setToolTip("The finished picture beside its negative: a graphic to share or a certificate")
+        self.nfr_proof.clicked.connect(lambda _=False: self.open_proof())
+        body.addWidget(self.nfr_proof)
         lay.addWidget(self.nfr_body)
 
         def fold(open_: bool):
@@ -5461,6 +5481,11 @@ class MainWindow(QMainWindow):
             self.nfr_picture.setVisible(True)
         else:
             self.nfr_picture.setVisible(False)
+        neg = proof.upright(nfr.negative(roll, f), f.negative_turns)
+        if neg is not None:
+            w = RIGHT_W - SCROLL_ROOM - 40
+            self.nfr_negative.setPixmap(QPixmap.fromImage(neg.scaled(w, w, Qt.KeepAspectRatio, Qt.SmoothTransformation)))
+        self.nfr_negative.setVisible(neg is not None)
         zones = ", ".join(f"Zone {z:g}" for *_xy, z, _got in f.points if z is not None)
         meter = f"{f.deviation:+.1f} stops from the meter" if f.deviation is not None else ""
         shutter = f"measured {nfr._shutter(f.shutter_measured)}" if f.shutter_measured else ""
@@ -5468,11 +5493,12 @@ class MainWindow(QMainWindow):
         rows = [("Taken", f.taken), ("Exposure", f.exposure), ("Shutter", shutter), ("Filters", ", ".join(f.filters)),
                 ("Metered", meter), ("Spots", zones), ("Developed", develop),
                 ("Lens", f.lens or roll.lens), ("Place", f.place or f.gps),
-                ("Title", f.title)] if not f.blank else [("Frame", "blank: left out of the roll's analysis")]
+                ("Title", f.title), ("Edge", proof_edge(roll, f)), ("Print", f.print), ("Edition", f.edition),
+                ("Notes", f.notes)] if not f.blank else [("Frame", "blank: left out of the roll's analysis")]
         self.nfr_meter.setEnabled(not f.blank and (f.deviation is not None or bool(f.points)))
         muted = COLORS["muted"]
         self.nfr_notes.setText("<table>" + "".join(
-            f"<tr><td style='color:{muted}; padding-right:10px'>{k}</td><td>{v}</td></tr>" for k, v in rows if v) + "</table>")
+            f"<tr><td style='color:{muted}; padding-right:10px'>{k}</td><td>{html.escape(v)}</td></tr>" for k, v in rows if v) + "</table>")
 
     def _nfr_landscape(self, roll: "nfr.Roll", f: "nfr.Frame") -> bool | None:
         """Whether the film frame in the phone's picture lies landscape, or None when unknown."""
@@ -6093,6 +6119,9 @@ class MainWindow(QMainWindow):
         n = len(self.grid.selectedItems())
         m = QMenu(self)
         m.addAction("Export Selected…", lambda: self.open_export(selected_only=True))
+        if n == 1:
+            p = self.photos[self.grid.row(self.grid.selectedItems()[0])]
+            m.addAction("Proof Sheet…", lambda: self.open_proof(p)).setEnabled(p.ok)
         m.addSeparator()
         m.addAction(f"Remove {n} Frames from List" if n > 1 else "Remove Frame from List", self.remove_selected_frames)
         m.exec(view.viewport().mapToGlobal(pos))
@@ -6429,6 +6458,8 @@ class MainWindow(QMainWindow):
         running = []
         if self._sheets:
             running.append("A contact sheet is still being made: quitting leaves it unfinished.")
+        if self._proofs:
+            running.append("A proof sheet is still being made: quitting leaves it unfinished.")
         if self._export_left > 0:
             done = self._export_total - self._export_left
             running.append(f"An export is still running: {done} of {self._export_total} files are written, "
@@ -9079,6 +9110,10 @@ class MainWindow(QMainWindow):
         m.addAction("Export…", self.open_export)
         sheet = m.addAction("Contact Sheet of This Roll…", lambda: self.open_contact_sheet())
         sheet.setEnabled(bool(self.group and self.group.kind == "roll"))
+        sheet = m.addAction("Proof Sheet of This Frame…", lambda: self.open_proof())
+        sheet.setToolTip("The finished picture beside its negative: a graphic to share or a certificate")
+        sheet.setEnabled(bool(self.current and self.current.ok))
+        m.setToolTipsVisible(True)
         m.exec(self.export_more.mapToGlobal(QPoint(self.export_more.width() - m.sizeHint().width(),
                                                    self.export_more.height() + 4)))
 
@@ -9315,6 +9350,136 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Contact sheet: {n} sheet{'s' if n > 1 else ''} saved.")
         if reveal:
             show_in_file_manager(str(result[0] if n == 1 else result[0].parent))
+
+
+    # ----- Proof sheet (one frame) -----------------------------------------
+    def _proof_parts(self, p: Photo) -> tuple:
+        """(the sheet as far as this frame's details go, the roll file's photo of the negative or None, the roll)"""
+        g = p.group
+        in_roll = bool(g and g.kind == "roll")
+        roll = self._nfr_roll(g)
+        f = roll.frame(int(p.exif.get("nfr_frame") or 0)) if roll else None
+        exif = self.exif_fields(p)
+        kept = p.exif.get("proof") or {}             # what was written for this frame's last sheet
+        dev = {**(roll.development if f else {}), **{k: v for k, v in exif.items() if v}}
+        seconds, temperature = dev.get("process_time_seconds"), dev.get("process_temperature_c")
+        push = int(exif.get("push_pull") or 0)
+        developed = [f"{dev.get('developer') or ''} {dev.get('process_dilution') or ''}".strip(),
+                     f"{seconds / 60:g} min" if seconds else "", f"{temperature:g} °C" if temperature else "",
+                     f"{'push' if push > 0 else 'pull'} {push:+d}" if push else ""]
+        scanned = engine.scan_details(p.path)
+        place = str(p.exif.get("gps_label") or "") or (f.place if f else "") \
+            or (g.location_label if g and not p.exif.get("gps") else "")
+        values = {
+            "camera": exif["camera_model"], "lens": exif["lens_model"],
+            "film": (engine.stock_by_id(exif["film_stock_id"]) or {}).get("displayName", "") or (roll.film if f else ""),
+            "exposure": exif["exposure"] or (f.exposure if f else ""), "filters": ", ".join(f.filters) if f else "",
+            "taken": exif["capture_date"], "place": kept.get("place", place), "gps": exif["gps"],
+            "frame": f"{g.name}, frame {f.number if f else g.photos.index(p) + 1}" if in_roll else "",
+            "edge": proof_edge(roll, f) if f else "", "development": ", ".join(x for x in developed if x),
+            "scan": ", ".join(x for x in (scanned["camera"], scanned["lens"]) if x)}
+        sheet = proof.Proof(
+            picture=to_pixmap(p.thumb).toImage(), negative=QImage(), values=values,
+            phone=proof.upright(nfr.preview(roll, f)) if f else None,
+            **{k: kept.get(k, getattr(f, v) if f else "")
+               for k, v in (("title", "title"), ("print", "print"), ("edition", "edition"), ("note", "notes"))})
+        return sheet, proof.upright(nfr.negative(roll, f), f.negative_turns) if f else None, roll if f else None
+
+    def open_proof(self, p: Photo | None = None):
+        """A picture beside its negative: a graphic to share, or a certificate to go with a print."""
+        p = p or self.current
+        if not p or not p.ok or p.thumb is None:
+            self.statusBar().showMessage("A proof sheet is made of a converted frame: select one.", 5000)
+            return
+        if p in self._proofs:
+            self.statusBar().showMessage(f"The proof sheet of {p.path.name} is already being made.", 5000)
+            return
+        import json
+        from dataclasses import asdict
+
+        from .proof_dialog import ProofDialog
+        opts = proof.ProofOptions()
+        try:                                          # the options of your last proof sheet
+            saved = json.loads(pref("proof") or "{}")
+            opts = proof.ProofOptions(**{k: v for k, v in saved.items() if k in proof.ProofOptions.__dataclass_fields__})
+        except (TypeError, ValueError):
+            pass
+        sheet, light_table, roll = self._proof_parts(p)
+        if roll:
+            opts.photographer, opts.contact = opts.photographer or roll.photographer, opts.contact or roll.contact
+        g = p.group
+        base = Path(self.export_extra.get("dest") or p.path.parent / "converted")
+        in_folder = g and g.kind == "roll" and self.export_extra.get("per_roll", True)
+        dest = base / engine.file_name("{name}", {"name": g.name}) if in_folder else base
+        dlg = ProofDialog(self, sheet.values["frame"] or p.path.name, sheet, light_table, None, opts, str(dest), FILE_MANAGER)
+        self._proof_dialog = (p, dlg)
+        st, path = p.settings.copy(), p.path
+        self.pool.start(Job(lambda: engine.negative_preview(path, st, 900),
+                            lambda r: self.signals.proof_scan.emit(p, r)))
+        try:
+            if not dlg.exec():
+                return
+        finally:
+            self._proof_dialog = None
+        opts, sheet, dest = dlg.options(), dlg.filled(), dlg.dest.text().strip()
+        set_pref("proof", json.dumps(asdict(opts)))
+        p.exif["proof"] = {"title": sheet.title, "place": sheet.values["place"], "print": sheet.print,
+                           "edition": sheet.edition, "note": sheet.note}      # the buyer is not kept
+        if not dest:
+            self.statusBar().showMessage("Choose a folder to save the proof sheet to.")
+            return
+        self._commit_history()
+        self._make_proof(p, sheet, opts, Path(dest))
+
+    def on_proof_scan(self, p: Photo, arr):
+        if self._proof_dialog and self._proof_dialog[0] is p and isinstance(arr, np.ndarray):
+            self._proof_dialog[1].set_scan(to_pixmap(arr).toImage())
+
+    def _make_proof(self, p: Photo, sheet: "proof.Proof", opts: "proof.ProofOptions", dest: Path):
+        """Render the picture (and the scan, when it is the negative shown) in the background; on_proof paints."""
+        self._proofs[p] = (sheet, opts, dest)
+        self.statusBar().showMessage(f"Proof sheet of {p.path.name}…")
+        if self._export_left <= 0 and not self._sheets and len(self._proofs) == 1:
+            engine.new_export_batch()        # names of earlier exports are free again
+        g, st, path = p.group, p.settings.copy(), p.path
+        in_roll = bool(g and g.kind == "roll")
+        number = g.photos.index(p) + 1 if in_roll else None
+        meta = engine.metadata_from_exif(self.exif_fields(p), g.name if in_roll else "", number)
+        export, tokens = self.export_opts, self._tokens(p)
+
+        def job():
+            return {"picture": engine.rendered_jpeg(path, st, 3000),
+                    "scan": engine.original_preview(path, st, 3000) if sheet.source == proof.SCAN else None,
+                    "files": [engine.export(path, dest, st, export, metadata=meta, tokens=tokens)] if opts.files else []}
+        self.export_pool.start(Job(job, lambda r: self.signals.proof.emit(p, r)))
+
+    def on_proof(self, p: Photo, result):
+        sheet, opts, dest = self._proofs.pop(p)
+        try:
+            if isinstance(result, str):               # "ERROR: ..."
+                raise OSError(result[7:])
+            sheet.picture = proof.upright(result["picture"])
+            if result["scan"] is not None:
+                sheet.negative = to_pixmap(result["scan"]).toImage()
+            name = p.path.stem
+            if opts.files:
+                out = engine.unique_path(dest / f"{name} negative.jpg", False)
+                if not sheet.negative.save(str(out), "JPG", 95):
+                    raise OSError(f"{out.name} could not be written")
+            name += " proof sheet.jpg" if opts.kind == "graphic" else " certificate.pdf"
+            out = proof.write(sheet, opts, engine.unique_path(dest / name, False))
+        except OSError as err:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.NoIcon)
+            box.setText(f"The proof sheet of {p.path.name} could not be made.")
+            box.setInformativeText(str(err))
+            box.addButton("OK", QMessageBox.AcceptRole)
+            box.open()
+            self.statusBar().showMessage("")
+            return
+        self.statusBar().showMessage(f"Proof sheet saved: {out.name}")
+        if opts.reveal:
+            show_in_file_manager(str(out.parent if opts.files else out))
 
 
 # The look: a grey window with black, borderless sections; a deep purple for anything chosen.
