@@ -12,6 +12,7 @@ import zipfile
 from pathlib import Path
 
 import support
+from PySide6.QtWidgets import QPushButton
 from support import TMP, close, close_all, idle, test_roll, window
 from dumbconvert import engine, nfr
 
@@ -148,6 +149,23 @@ class MatchTest(unittest.TestCase):
         self.assertEqual(nfr.match(scans, self.roll), [5, 1, 2, 4])
         self.assertEqual(nfr.match(scans, self.roll, "order", 1), [6, 2, 4, 5])
         self.assertEqual(nfr.match(scans, self.roll, "reverse"), [1, 5, 4, 2])
+
+
+    def test_a_frame_that_is_not_on_the_film_is_skipped(self):
+        scans = [f"scan{i}.tif" for i in range(1, 6)]
+        roll = nfr.read(write_nfr(TMP / "nfr" / "skip.nfr", roll_doc(6)))
+        for mode in ("number", "order"):
+            self.assertEqual(nfr.match(scans, roll, mode, skipped={1}), [2, 3, 4, 5, 6])
+            self.assertEqual(nfr.match(scans, roll, mode, skipped={3, 4}), [1, 2, 5, 6, 0])
+            self.assertEqual(nfr.match(scans, roll, mode, 1, skipped={3}), [2, 4, 5, 6, 0])
+        self.assertEqual(nfr.match(scans, roll, "reverse", skipped={6}), [1, 2, 3, 4, 5][::-1])
+
+    def test_a_scan_that_was_not_logged_gets_a_blank(self):
+        scans = [f"scan{i}.tif" for i in range(1, 6)]
+        roll = nfr.read(write_nfr(TMP / "nfr" / "blank.nfr", roll_doc(6)))
+        for mode in ("number", "order"):
+            self.assertEqual(nfr.match(scans, roll, mode, unlogged={"scan2.tif"}), [1, 0, 2, 3, 4])
+            self.assertEqual(nfr.match(scans, roll, mode, skipped={1}, unlogged={"scan1.tif", "scan3.tif"}), [0, 2, 0, 3, 4])
 
 
 class MeteringTest(unittest.TestCase):
@@ -287,6 +305,33 @@ class DialogTest(unittest.TestCase):
         dlg.deleteLater()
         again.deleteLater()
 
+    def test_skip_a_frame_and_insert_a_blank(self):
+        from dumbconvert.nfr_dialog import NfrDialog
+        roll = nfr.read(write_nfr(TMP / "nfr" / "differ.nfr", roll_doc(5)))
+        scans = [(f"scan{i}.tif", None) for i in range(1, 5)]
+        dlg = NfrDialog(None, roll, scans)
+        self.assertIn("Without a scan: #5", dlg.count.text())
+        dlg.skips[0].click()                                    # frame 1 is not on the film
+        self.assertEqual(list(dlg.mapping().values()), [2, 3, 4, 5])
+        self.assertEqual((dlg.table.rowCount(), dlg._rows), (5, [1, 2, 3, 4]))
+        self.assertIn("Not on the film", dlg.table.item(0, 4).text())
+        self.assertFalse(dlg.table.cellWidget(1, 3).pixmap().isNull())      # each picture in the row of its scan
+        dlg.blanks[1].click()                                   # scan 2 was not logged
+        self.assertEqual(list(dlg.mapping().values()), [2, 0, 3, 4])
+        self.assertFalse(dlg.combos[1].isEnabled())
+        again = NfrDialog(None, roll, scans, json.loads(json.dumps(dlg.state())))       # kept with the roll
+        self.assertEqual(list(again.mapping().values()), [2, 0, 3, 4])
+        dlg.offset.setValue(1)                                  # what is on the film stays as it was said
+        self.assertEqual(list(dlg.mapping().values()), [3, 0, 4, 5])
+        dlg.offset.setValue(0)
+        dlg.blanks[1].click()
+        dlg.table.cellWidget(0, 2).findChildren(QPushButton)[0].click()      # Use again
+        support.pump(0.1)
+        self.assertEqual(list(dlg.mapping().values()), [1, 2, 3, 4])
+        self.assertEqual((dlg.table.rowCount(), dlg.state()["skipped"], dlg.state()["unlogged"]), (4, [], []))
+        dlg.deleteLater()
+        again.deleteLater()
+
     def test_scan_pictures_come_in_while_open(self):
         from PySide6.QtGui import QPixmap
         from dumbconvert.nfr_dialog import NfrDialog
@@ -353,6 +398,22 @@ class AppTest(unittest.TestCase):
 
         data = win._session()
         self.assertEqual(data["groups"][0]["nfr"]["path"], str(roll.path))
+
+    def test_a_scan_that_was_not_logged_is_still_part_of_the_roll(self):
+        self.win = win = window()
+        win.add_rolls([test_roll(3, name="Missed roll")])
+        idle(win)
+        g = win.group
+        roll = nfr.read(write_nfr(TMP / "nfr" / "missed.nfr", roll_doc(3)))
+        names = [p.path.name for p in g.photos]
+        differ = {"skipped": [1], "unlogged": [names[1]]}
+        win.apply_nfr(g, roll, {"mode": "auto", "offset": 0, "chosen": {}, **differ, "stock_id": "", "replace": False,
+                                "parts": ["gear", "when", "exposure", "development"],
+                                "mapping": dict(zip(names, nfr.match(names, roll, **differ)))})
+        self.assertEqual([p.exif.get("nfr_frame") for p in g.photos], [2, None, 3])
+        self.assertNotIn("exposure", g.photos[1].exif)
+        self.assertEqual([p.settings.shadow_tone for p in g.photos], [0.08] * 3)      # the whole film was pushed
+        self.assertEqual((g.nfr["skipped"], g.nfr["unlogged"]), ([1], [names[1]]))    # for the next time
 
     def test_a_roll_file_in_the_folder_opens_the_import(self):
         folder = TMP / "rolls" / "with-nfr"

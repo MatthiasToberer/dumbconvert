@@ -126,6 +126,11 @@ the file on the window. A window then pairs the scans with the frames of the log
   roll, else the order. Scans whose name has no number (`flatfile.ARW`) are paired with no frame.
 - **Shift** moves every scan that many frames on (frame 1 not scanned, a leader scanned first). A row's menu
   pairs one scan by hand.
+- **Skip frame** leaves out a logged frame that is not on the film, e.g. the first one, taken before the film was
+  wound on far enough: the next frames move up. It stays in the list, **Use again** takes it back.
+- **Insert blank** is for a scan that is not in the log (you forgot to meter it): it gets no frame, and the logged
+  frames move on by one. It still gets what belongs to the whole roll: film, camera, lens, development.
+- The line below the list names the frames left without a scan. Both choices are kept with the roll.
 - **Film**: the roll's film found in the film list by maker and name (`HP5+` is Ilford HP5 Plus), else
   "Other B&W / colour negative"; it can be changed.
 - **Fill in** picks what the log fills in. A detail you typed is kept, unless **Also replace** is on. Importing

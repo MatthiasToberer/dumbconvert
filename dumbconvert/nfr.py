@@ -11,6 +11,8 @@ How a roll's scans pair with its frames (`match`):
   * "reverse": the same, the last scan first (a roll scanned from its end).
   * "auto": "number" when every numbered scan names a frame of the roll, else "order".
 `offset` moves every scan that many frames on (a leader or a test shot scanned first).
+Where film and log differ, the rest moves up: `skipped` frames are in the log but not on the film (shot
+before the film was wound on far enough), `unlogged` scans are on the film but not in the log.
 """
 
 import io
@@ -542,17 +544,29 @@ def resolve_mode(scans: list[str], roll: Roll) -> str:
     return "number" if numbers and len(set(numbers)) == len(numbers) and set(numbers) <= have else "order"
 
 
-def match(scans: list[str], roll: Roll, mode: str = "auto", offset: int = 0) -> list[int]:
-    """For each scan (by file name, in the roll's order) the number of its frame, 0 for none."""
+def match(scans: list[str], roll: Roll, mode: str = "auto", offset: int = 0, skipped=(), unlogged=()) -> list[int]:
+    """For each scan (by file name, in the roll's order) the number of its frame, 0 for none.
+    `skipped`: frame numbers no scan gets; `unlogged`: file names of scans that get no frame."""
     if mode == "auto":
         mode = resolve_mode(scans, roll)
     have = {f.number for f in roll.frames}
     if mode == "number":
-        return [n + offset if n is not None and n + offset in have else 0 for n in map(frame_number, scans)]
+        gaps = [n for n in map(frame_number, unlogged) if n is not None]
+
+        def frame_of(scan: str) -> int:
+            n = frame_number(scan)
+            if n is None or scan in unlogged:
+                return 0
+            n += offset - sum(gap < n for gap in gaps)
+            for s in sorted(skipped):
+                n += s <= n
+            return n if n in have else 0
+        return [frame_of(s) for s in scans]
     numbered = sorted((i for i, s in enumerate(scans) if frame_number(s) is not None), key=lambda i: natural_key(scans[i]))
     if mode == "reverse":
         numbered.reverse()
-    frames = [f.number for f in roll.frames if not f.blank]
+    numbered = [i for i in numbered if scans[i] not in unlogged]
+    frames = [f.number for f in roll.frames if not f.blank and f.number not in skipped]
     out = [0] * len(scans)
     for k, i in enumerate(numbered):
         if 0 <= k + offset < len(frames):

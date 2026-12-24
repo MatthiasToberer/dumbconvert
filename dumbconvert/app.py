@@ -5922,7 +5922,7 @@ class MainWindow(QMainWindow):
             """The frame's conversion, else its negative turned positive, read now if not loaded yet."""
             if p.thumb is not None:
                 return to_pixmap(p.thumb)
-            neg = p.neg if p.neg is not None else engine.negative_preview(p.path, p.settings, 240)
+            neg = p.neg if p.neg is not None else engine.negative_preview(p.path, p.settings, 480)
             return to_pixmap(255 - neg) if neg is not None else None
         scans = [(p.path.name, lambda p=p: picture(p)) for p in g.photos]
         from .nfr_dialog import NfrDialog
@@ -5938,6 +5938,7 @@ class MainWindow(QMainWindow):
         """Fill in a roll and its frames from a Negativicer roll. A detail typed by hand stays unless
         state["replace"]; values the previous import wrote are taken back first."""
         parts, replace, mapping = set(state["parts"]), bool(state["replace"]), state["mapping"]
+        skipped, unlogged = state.get("skipped") or (), state.get("unlogged") or ()
 
         def roll_value(attr: str, value):
             if value and (replace or not getattr(g, attr)):
@@ -5951,7 +5952,7 @@ class MainWindow(QMainWindow):
         if "when" in parts:
             roll_value("date", roll.date)
             if replace or not g.location:             # the roll's place: where its first frame was taken
-                first = next((f for f in roll.frames if f.gps), None)
+                first = next((f for f in roll.frames if f.gps and f.number not in skipped), None)
                 if first:
                     g.location, g.location_label = first.gps, first.place
         if "development" in parts:
@@ -5966,20 +5967,20 @@ class MainWindow(QMainWindow):
             for k, v in (p.exif.pop("nfr_tone", None) or {}).items():     # the last import's development start
                 setattr(p.settings, k, getattr(p.settings, k) - v if k == "shadow_tone" else getattr(p.settings, k) / v)
             f = roll.frame(mapping.get(p.path.name, 0))
-            if f is None:
-                continue
-            paired += 1
-            p.exif["nfr_frame"] = f.number
-            if f.blank:
-                p.exif["nfr_blank"] = True
-            if "development" in parts and not f.blank:
-                tone = metering.development_start(roll.push_pull)
+            if "development" in parts and (p.path.name in unlogged if f is None else not f.blank):
+                tone = metering.development_start(roll.push_pull)            # also a scan the log missed: same film
                 for k, v in tone.items():
                     setattr(p.settings, k, getattr(p.settings, k) + v if k == "shadow_tone" else getattr(p.settings, k) * v)
                 if tone:
                     p.exif["nfr_tone"] = tone
                     self._commit_history(p)
                     self.render_thumb(p)
+            if f is None:
+                continue
+            paired += 1
+            p.exif["nfr_frame"] = f.number
+            if f.blank:
+                p.exif["nfr_blank"] = True
             values = {}
             if "when" in parts:
                 values.update(capture_date=f.taken, gps=f.gps)

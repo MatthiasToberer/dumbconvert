@@ -3,18 +3,22 @@
 Each scan of the roll is a row: its picture, its file name, the frame it is paired with (a menu) and
 that frame's reference picture and notes. The pairing comes from nfr.match (Order and Shift above
 the list); a frame picked in a row's menu wins until Order or Shift change.
+
+Film and log can differ: "Skip frame" leaves out a logged frame that is not on the film (it stays in the
+list as a row of its own, to take back), "Insert blank" tells that a scan is not in the log. Either way
+the scans after it move up.
 """
 
 from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QCompleter, QDialog, QDialogButtonBox,
-                               QHBoxLayout, QHeaderView, QLabel, QSpinBox, QTableWidget, QTableWidgetItem,
-                               QVBoxLayout)
+                               QHBoxLayout, QHeaderView, QLabel, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem,
+                               QVBoxLayout, QWidget)
 
 from . import engine, nfr
 from .exif_panel import ChevronCombo
 
-THUMB = QSize(84, 56)
+THUMB = QSize(228, 176)          # large enough to tell similar scenes apart, upright pictures too
 ORDERS = [("auto", "Automatic"), ("number", "Number in the file name"), ("order", "File names in order"),
           ("reverse", "File names, last first")]
 # (key, label): what the import may fill in
@@ -23,21 +27,49 @@ PARTS = [("film", "Film stock"), ("gear", "Camera and lens"), ("when", "Date and
          ("metering", "Print as metered")]
 
 
-def _scaled(pix: QPixmap | None) -> QPixmap | None:
-    return pix.scaled(THUMB, Qt.KeepAspectRatio, Qt.SmoothTransformation) if pix and not pix.isNull() else None
+def _scaled(pix: QPixmap | None, ratio: float = 1.0) -> QPixmap | None:
+    """Fitted into THUMB; `ratio`: the screen's pixels per point, so it is sharp on a Retina display."""
+    if not pix or pix.isNull():
+        return None
+    out = pix.scaled(THUMB * ratio, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+    out.setDevicePixelRatio(ratio)
+    return out
+
+
+def _centred(text: str = "") -> QLabel:
+    lab = QLabel(text)
+    lab.setAlignment(Qt.AlignCenter)
+    return lab
+
+
+def _stack(*widgets) -> QWidget:
+    """Widgets one below the other, in the middle of a tall table cell."""
+    box = QWidget()
+    lay = QVBoxLayout(box)
+    lay.setContentsMargins(8, 4, 8, 4)
+    lay.setSpacing(6)
+    lay.addStretch(1)
+    for w in widgets:
+        lay.addWidget(w)
+    lay.addStretch(1)
+    return box
 
 
 class NfrDialog(QDialog):
     def __init__(self, parent, roll: nfr.Roll, scans: list[tuple[str, object]], state: dict | None = None):
         """scans: (file name, picture) per frame of the DumbConvert roll, in its order; the picture is a
         QPixmap, None, or a function that makes one (called one row at a time while the window is open).
-        state: a previous import's choices (mode, offset, chosen, stock_id, parts, replace)."""
+        state: a previous import's choices (mode, offset, chosen, skipped, unlogged, stock_id, parts, replace)."""
         super().__init__(parent)
         state = state or {}
         self.roll, self.names = roll, [s[0] for s in scans]
         self.chosen: dict[str, int] = dict(state.get("chosen") or {})    # file name -> frame picked by hand
+        have = {f.number for f in roll.frames}
+        self.skipped: set[int] = {n for n in state.get("skipped") or [] if n in have}            # logged, not on the film
+        self.unlogged: set[str] = {n for n in state.get("unlogged") or [] if n in self.names}    # on the film, not logged
         self.setWindowTitle("Negativicer Roll")
-        self.resize(980, 720)
+        room = self.screen().availableSize()
+        self.resize(min(1180, room.width() - 40), min(960, room.height() - 60))
         lay = QVBoxLayout(self)
         lay.setSpacing(10)
 
@@ -91,16 +123,19 @@ class NfrDialog(QDialog):
         self.table.setColumnWidth(0, THUMB.width() + 12)
         self.table.setColumnWidth(3, THUMB.width() + 12)
         self.table.verticalHeader().setDefaultSectionSize(THUMB.height() + 10)
+        self.table.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self._previews: dict[int, QPixmap | None] = {}
         self.combos: list[QComboBox] = []
+        self.skips: list[QPushButton] = []
+        self.blanks: list[QPushButton] = []
+        self._rows: list[int] = list(range(len(scans)))      # the table row of each scan: skipped frames have rows too
         self._waiting: list[tuple[int, object]] = []         # rows whose scan picture is still to make
         for r, (name, pix) in enumerate(scans):
-            scan = QLabel("–")
-            scan.setAlignment(Qt.AlignCenter)
+            scan = _centred("–")
             self.table.setCellWidget(r, 0, scan)
             if callable(pix):
                 self._waiting.append((r, pix))
-            elif (pix := _scaled(pix)) is not None:
+            elif (pix := _scaled(pix, self.devicePixelRatioF())) is not None:
                 scan.setPixmap(pix)
             self.table.setItem(r, 1, QTableWidgetItem(name))
             c = ChevronCombo()
@@ -108,11 +143,17 @@ class NfrDialog(QDialog):
             for f in roll.frames:
                 c.addItem(f"#{f.number}" + ("  (blank)" if f.blank else ""), f.number)
             c.activated.connect(lambda _i, r=r: self._picked(r))
-            self.table.setCellWidget(r, 2, c)
+            skip, blank = QPushButton("Skip frame"), QPushButton("Insert blank")
+            skip.setToolTip("This logged frame is not on the film: leave it out, the next frames move up")
+            for b in (skip, blank):
+                b.setAutoDefault(False)
+            skip.clicked.connect(lambda _=False, r=r: self.skip(r))
+            blank.clicked.connect(lambda _=False, r=r: self.toggle_blank(r))
+            self.table.setCellWidget(r, 2, _stack(c, skip, blank))
             self.combos.append(c)
-            pic = QLabel()
-            pic.setAlignment(Qt.AlignCenter)
-            self.table.setCellWidget(r, 3, pic)
+            self.skips.append(skip)
+            self.blanks.append(blank)
+            self.table.setCellWidget(r, 3, _centred())
             self.table.setItem(r, 4, QTableWidgetItem(""))
         lay.addWidget(self.table, 1)
 
@@ -158,11 +199,11 @@ class NfrDialog(QDialog):
             return
         r, make = self._waiting.pop(0)
         try:
-            pix = _scaled(make())
+            pix = _scaled(make(), self.devicePixelRatioF())
         except Exception:
             pix = None
         if pix is not None:
-            self.table.cellWidget(r, 0).setPixmap(pix)
+            self.table.cellWidget(self._rows[r], 0).setPixmap(pix)
 
     # ----- pairing -------------------------------------------------------------
     def _rematch(self, *_):
@@ -170,13 +211,69 @@ class NfrDialog(QDialog):
         self._fill(keep_chosen=False)
 
     def _fill(self, keep_chosen: bool):
-        auto = nfr.match(self.names, self.roll, self.order.currentData(), self.offset.value())
+        auto = nfr.match(self.names, self.roll, self.order.currentData(), self.offset.value(), self.skipped, self.unlogged)
         for r, n in enumerate(auto):
             if keep_chosen and self.names[r] in self.chosen:
                 n = self.chosen[self.names[r]]
-            self.combos[r].setCurrentIndex(max(self.combos[r].findData(n), 0))
+            c = self.combos[r]
+            for i in range(1, c.count()):
+                c.model().item(i).setEnabled(c.itemData(i) not in self.skipped)
+            c.setCurrentIndex(max(c.findData(n), 0))
+        self._place_skipped()
+        for r in range(len(self.names)):
             self._show_frame(r)
         self._count()
+
+    def skip(self, r: int):
+        """The frame this scan is paired with is not on the film."""
+        n = int(self.combos[r].currentData() or 0)
+        if n:
+            self.skipped.add(n)
+            self.chosen = {name: f for name, f in self.chosen.items() if f != n}
+            self._fill(keep_chosen=True)
+
+    def use_again(self, number: int):
+        self.skipped.discard(number)
+        self._fill(keep_chosen=True)
+
+    def toggle_blank(self, r: int):
+        """This scan is not in the log (or is, after all)."""
+        name = self.names[r]
+        self.unlogged ^= {name}
+        self.chosen.pop(name, None)
+        self._fill(keep_chosen=True)
+
+    def _place_skipped(self):
+        """A row for each skipped frame, before the first scan paired with a later one."""
+        at = self.table.verticalScrollBar().value()
+        for row in sorted(set(range(self.table.rowCount())) - set(self._rows), reverse=True):
+            self.table.removeRow(row)
+        frames = [int(c.currentData() or 0) for c in self.combos]
+        backwards = self.order.currentData() == "reverse"
+        self._rows = list(range(len(self.names)))
+        for n in sorted(self.skipped, reverse=backwards):
+            later = (r for r, f in enumerate(frames) if f and (f < n if backwards else f > n))
+            r = next(later, len(frames))
+            row = self._rows[r] if r < len(frames) else self.table.rowCount()
+            self.table.insertRow(row)
+            self._rows = [x + (x >= row) for x in self._rows]
+            self._fill_skipped(row, n)
+        self.table.verticalScrollBar().setValue(at)
+
+    def _fill_skipped(self, row: int, n: int):
+        self.table.setCellWidget(row, 0, _centred("Skipped"))
+        self.table.setItem(row, 1, QTableWidgetItem(""))
+        again = QPushButton("Use again")
+        again.setAutoDefault(False)
+        # queued: the click removes the row the button is in
+        again.clicked.connect(lambda _=False: self.use_again(n), Qt.QueuedConnection)
+        self.table.setCellWidget(row, 2, _stack(_centred(f"#{n}"), again))
+        pic = _centred("–")
+        if (pix := self._preview(n)) is not None:
+            pic.setPixmap(pix)
+        pic.setEnabled(False)                # drawn faint
+        self.table.setCellWidget(row, 3, pic)
+        self.table.setItem(row, 4, QTableWidgetItem(f"Not on the film: left out  ·  {self.roll.frame(n).summary()}"))
 
     def _picked(self, r: int):
         self.chosen[self.names[r]] = int(self.combos[r].currentData() or 0)
@@ -188,20 +285,26 @@ class NfrDialog(QDialog):
             f = self.roll.frame(number)
             data = nfr.preview(self.roll, f) if f else None
             pix = QPixmap()
-            self._previews[number] = _scaled(pix) if data and pix.loadFromData(data) else None
+            self._previews[number] = _scaled(pix, self.devicePixelRatioF()) if data and pix.loadFromData(data) else None
         return self._previews[number]
 
     def _show_frame(self, r: int):
         n = int(self.combos[r].currentData() or 0)
         f = self.roll.frame(n) if n else None
-        pic: QLabel = self.table.cellWidget(r, 3)
+        pic: QLabel = self.table.cellWidget(self._rows[r], 3)
         pix = self._preview(n) if f else None
         pic.setPixmap(pix if pix else QPixmap())
         pic.setText("" if pix else "–")
-        notes = f.summary() if f else "No frame: nothing is filled in"
+        blank = self.names[r] in self.unlogged
+        self.combos[r].setEnabled(not blank)
+        self.skips[r].setEnabled(f is not None)
+        self.blanks[r].setText("Remove blank" if blank else "Insert blank")
+        self.blanks[r].setToolTip("This scan is in the log after all" if blank else
+                                  "This scan is not in the log: it gets a blank, the logged frames move on by one")
+        notes = f.summary() if f else "Not in the log: only the roll's own details" if blank else "No frame: nothing is filled in"
         if f and f.gps:
             notes += f"  ·  {f.gps}"
-        self.table.item(r, 4).setText(notes)
+        self.table.item(self._rows[r], 4).setText(notes)
 
     def _count(self):
         mapping = self.mapping()
@@ -210,6 +313,9 @@ class NfrDialog(QDialog):
         text = f"{len(used)} of {len(self.names)} scans paired with a frame."
         if double:
             text += f"  {double} frame{'s are' if double > 1 else ' is'} paired with more than one scan."
+        left = [f"#{f.number}" for f in self.roll.frames if not f.blank and f.number not in self.skipped and f.number not in used]
+        if left:
+            text += f"  Without a scan: {', '.join(left[:8])}{' …' if len(left) > 8 else ''}"
         self.count.setText(text)
 
     # ----- result ----------------------------------------------------------------
@@ -219,5 +325,6 @@ class NfrDialog(QDialog):
 
     def state(self) -> dict:
         return {"mode": self.order.currentData(), "offset": self.offset.value(), "chosen": dict(self.chosen),
+                "skipped": sorted(self.skipped), "unlogged": sorted(self.unlogged),
                 "stock_id": self.stock.currentData() or "",
                 "parts": [k for k, b in self.parts.items() if b.isChecked()], "replace": self.replace.isChecked()}
