@@ -62,6 +62,13 @@ class Proof:
     edition: str = ""
     buyer: str = ""
     note: str = ""
+    mono: bool = False                # black-and-white film: its negative is shown in neutral grey
+
+    @property
+    def shown_negative(self) -> QImage:
+        """The negative as the sheet shows it. A photo of B&W film takes on the light's colour (a light table
+        is often blue), which says nothing about the film. `negative` itself stays as it was photographed."""
+        return self.negative.convertToFormat(QImage.Format_Grayscale8) if self.mono else self.negative
 
 
 def upright(data: bytes | None, turns_left: int = 0) -> QImage | None:
@@ -195,11 +202,11 @@ def paint_graphic(p: QPainter, proof: Proof, o: ProofOptions):
     head = 58 if proof.title else 0
     foot = 34.0
     text = head + below + foot + (18 if items else 0)
-    small = [proof.negative] + ([proof.phone] if o.phone and proof.phone else [])
+    small = [proof.shown_negative] + ([proof.phone] if o.phone and proof.phone else [])
     area = QRectF(side, top, w - 2 * side, h - 2 * top - text - 30)
     big, places = arrange(area, proof.picture, small, 16)
     _picture(p, proof.picture, big, FROM_NEGATIVE)
-    _picture(p, proof.negative, places[0])
+    _picture(p, small[0], places[0])
     if len(places) > 1:
         _picture(p, proof.phone, places[1], FROM_PHONE, 14)
     y = h - top - text
@@ -249,8 +256,9 @@ def paint_certificate(p: QPainter, proof: Proof, o: ProofOptions, page: int):
             _line(p, QRectF(x, sign + 6, half, 0), label, 18, muted)
         return
 
-    shots = [(proof.negative, "The negative, photographed after development. Not inverted."
-              if proof.source == LIGHT_TABLE else "The negative, as the camera or scanner saw it. Not inverted.", "")]
+    how = "Not inverted, shown in grey." if proof.mono else "Not inverted."
+    shots = [(proof.shown_negative, f"The negative, photographed after development. {how}"
+              if proof.source == LIGHT_TABLE else f"The negative, as the camera or scanner saw it. {how}", "")]
     if o.phone and proof.phone:
         shots.append((proof.phone, "The scene, photographed with the phone when the frame was exposed.", FROM_PHONE))
     edge = proof.values.get("edge")

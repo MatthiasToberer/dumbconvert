@@ -240,7 +240,7 @@ A sheet that shows the finished picture beside the film negative it came from: r
   statement and says so: nothing is verified.
 
 The negative is the photo in the roll file (NFR 1.2) when there is one, else the scan before conversion; you can
-choose. Title, place, print, edition and note start with what the roll file says and are kept with the frame; the
+choose. Black-and-white film is shown in neutral grey, whatever the colour of the light behind it. Title, place, print, edition and note start with what the roll file says and are kept with the frame; the
 buyer is not. You pick which data is shown; coordinates are off at first. The finished picture (as the Export
 window is set) and the negative (JPEG) can be saved beside the sheet as files of their own.
 

@@ -9380,7 +9380,7 @@ class MainWindow(QMainWindow):
             "scan": ", ".join(x for x in (scanned["camera"], scanned["lens"]) if x)}
         sheet = proof.Proof(
             picture=to_pixmap(p.thumb).toImage(), negative=QImage(), values=values,
-            phone=proof.upright(nfr.preview(roll, f)) if f else None,
+            phone=proof.upright(nfr.preview(roll, f)) if f else None, mono=p.settings.mode == "bw",
             **{k: kept.get(k, getattr(f, v) if f else "")
                for k, v in (("title", "title"), ("print", "print"), ("edition", "edition"), ("note", "notes"))})
         return sheet, proof.upright(nfr.negative(roll, f), f.negative_turns) if f else None, roll if f else None

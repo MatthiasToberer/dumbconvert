@@ -110,6 +110,21 @@ class SheetTest(unittest.TestCase):
         self.assertEqual(data.count(b"/Type /Page\n"), 2)
         self.assertEqual(len(proof.pages(self.sheet(), proof.ProofOptions(kind="certificate"), 0.2)), 2)
 
+    def test_a_bw_negative_is_shown_in_neutral_grey(self):
+        def spread(img):
+            """The largest difference between red, green and blue anywhere in the picture."""
+            colours = [img.pixelColor(x, y) for x in range(0, img.width(), 7) for y in range(0, img.height(), 7)]
+            return max(max(c.red(), c.green(), c.blue()) - min(c.red(), c.green(), c.blue()) for c in colours)
+        for source in (proof.LIGHT_TABLE, proof.SCAN):
+            for mono in (True, False):
+                sheet = self.sheet(source=source, mono=mono)
+                sheet.negative, sheet.phone = image(330, 200, "#5560c0"), None      # on a blue light table
+                sheet.picture = image(300, 200, "#808080")
+                for kind in proof.KINDS:
+                    shown = proof.pages(sheet, proof.ProofOptions(kind=kind), 0.5)[-1]
+                    (self.assertLess if mono else self.assertGreater)(spread(shown), 40, (source, kind))
+                self.assertGreater(spread(sheet.negative), 40)                      # the photo itself is kept as it was
+
     def test_only_what_is_chosen_and_known(self):
         sheet = self.sheet()
         sheet.values = {"camera": "FX-3", "gps": "48, 11", "lens": ""}
@@ -144,6 +159,7 @@ class AppTest(unittest.TestCase):
         sheet, light_table, _roll = win._proof_parts(p)
         self.assertEqual((sheet.title, sheet.print, sheet.edition, sheet.note), ("Rain <b>", "Fibre 30 × 40", "3 of 10", "A note"))
         self.assertEqual(sheet.values["edge"], "KODAK 400TX, No. 14")
+        self.assertTrue(sheet.mono)                                              # Tri-X
         self.assertEqual(sheet.values["place"], "Viktualienmarkt, München")
         self.assertIn("Rodinal 1+50, 16 min, 20 °C, push +1", sheet.values["development"])
 
